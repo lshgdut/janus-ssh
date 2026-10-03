@@ -1,16 +1,34 @@
 {
-  "nav": {
-    "profiles": "Profiles",
-    "hosts": "SSH Hosts",
-    "settings": "Settings"
+  "nav": { "profiles": "Profiles", "hosts": "SSH Hosts", "settings": "Settings" },
+  "common": {
+    "start": "Start", "stop": "Stop", "loading": "Loading…",
+    "error": "Error", "dismiss": "Dismiss"
   },
   "profiles": {
-    "title": "Profiles",
-    "new": "New Profile",
-    "empty": "No profiles yet. Click \"New Profile\" to create one."
+    "title": "Profiles", "new": "New Profile",
+    "empty": "No profiles yet. Click \"New Profile\" to create one.",
+    "start": "Start", "stop": "Stop",
+    "created": "Profile \"{{name}}\" created",
+    "updated": "Profile \"{{name}}\" updated",
+    "deleted": "Profile deleted",
+    "duplicated": "Profile duplicated as \"{{name}}\"",
+    "started": "Profile started",
+    "stopped": "Profile stopped",
+    "stoppedAll": "All profiles stopped",
+    "createFailed": "Failed to create \"{{name}}\" — {{error}}",
+    "updateFailed": "Failed to update \"{{name}}\" — {{error}}",
+    "deleteFailed": "Failed to delete profile — {{error}}",
+    "duplicateFailed": "Failed to duplicate profile — {{error}}",
+    "startFailed": "Failed to start profile — {{error}}",
+    "stopFailed": "Failed to stop profile — {{error}}",
+    "stopAllFailed": "Failed to stop all profiles — {{error}}"
   },
+  "hosts": { "title": "SSH Hosts", "placeholder": "Coming soon — T7" },
   "settings": {
-    "title": "Settings",
-    "theme": "Theme"
+    "title": "Settings", "theme": "Theme", "language": "Language",
+    "systemTheme": "System", "light": "Light", "dark": "Dark",
+    "english": "English", "chinese": "中文",
+    "saved": "Settings saved",
+    "saveFailed": "Failed to save settings — {{error}}"
   }
 }
