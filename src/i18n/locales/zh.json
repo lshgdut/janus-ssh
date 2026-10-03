@@ -1,16 +1,34 @@
 {
-  "nav": {
-    "profiles": "配置文件",
-    "hosts": "SSH 主机",
-    "settings": "设置"
+  "nav": { "profiles": "配置文件", "hosts": "SSH 主机", "settings": "设置" },
+  "common": {
+    "start": "启动", "stop": "停止", "loading": "加载中…",
+    "error": "错误", "dismiss": "关闭"
   },
   "profiles": {
-    "title": "配置文件",
-    "new": "新建配置",
-    "empty": "暂无配置。点击\"新建配置\"创建。"
+    "title": "配置文件", "new": "新建配置文件",
+    "empty": "暂无配置。点击 \"新建配置文件\" 来创建。",
+    "start": "启动", "stop": "停止",
+    "created": "已创建配置 \"{{name}}\"",
+    "updated": "已更新配置 \"{{name}}\"",
+    "deleted": "已删除配置",
+    "duplicated": "已复制配置为 \"{{name}}\"",
+    "started": "配置已启动",
+    "stopped": "配置已停止",
+    "stoppedAll": "已停止所有配置",
+    "createFailed": "创建 \"{{name}}\" 失败 — {{error}}",
+    "updateFailed": "更新 \"{{name}}\" 失败 — {{error}}",
+    "deleteFailed": "删除配置失败 — {{error}}",
+    "duplicateFailed": "复制配置失败 — {{error}}",
+    "startFailed": "启动配置失败 — {{error}}",
+    "stopFailed": "停止配置失败 — {{error}}",
+    "stopAllFailed": "停止所有配置失败 — {{error}}"
   },
+  "hosts": { "title": "SSH 主机", "placeholder": "即将推出 — T7" },
   "settings": {
-    "title": "设置",
-    "theme": "主题"
+    "title": "设置", "theme": "主题", "language": "语言",
+    "systemTheme": "跟随系统", "light": "浅色", "dark": "深色",
+    "english": "English", "chinese": "中文",
+    "saved": "设置已保存",
+    "saveFailed": "保存设置失败 — {{error}}"
   }
 }
