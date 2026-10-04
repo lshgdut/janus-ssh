@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 
 interface Props {
   to: string;
-  icon: ReactNode;
+  icon?: ReactNode;
   children: ReactNode;
 }
 
@@ -22,7 +22,7 @@ export function NavLink({ to, icon, children }: Props) {
       }
     >
       {icon}
-      <span>{children}</span>
+      {children}
     </RouterNavLink>
   );
 }
