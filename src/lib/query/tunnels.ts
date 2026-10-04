@@ -2,10 +2,16 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { listTunnels, startTunnel, stopTunnel, stopAllTunnels } from "@/lib/api/tunnels";
+import type { Profile } from "@/lib/schemas";
 import { qk } from "./keys";
 
 export function useTunnels() {
   return useQuery({ queryKey: qk.tunnels.all, queryFn: listTunnels });
+}
+
+function findProfileName(qc: ReturnType<typeof useQueryClient>, profileId: string): string {
+  const cached = qc.getQueryData<Profile[]>(qk.profiles.all);
+  return cached?.find((p) => p.id === profileId)?.name ?? profileId;
 }
 
 export function useStartTunnel() {
@@ -13,13 +19,15 @@ export function useStartTunnel() {
   const { t } = useTranslation();
   return useMutation({
     mutationFn: (profileId: string) => startTunnel(profileId),
-    onSuccess: () => {
+    onSuccess: (_void, profileId) => {
       qc.invalidateQueries({ queryKey: qk.tunnels.all });
-      toast.success(t("profiles.started"));
+      const name = findProfileName(qc, profileId);
+      toast.success(t("profiles.started", { name }));
     },
-    onError: (e, profileId) =>
-      toast.error(t("profiles.startFailed",
-        { id: profileId, error: String(e) })),
+    onError: (e, profileId) => {
+      const name = findProfileName(qc, profileId);
+      toast.error(t("profiles.startFailed", { name, error: String(e) }));
+    },
   });
 }
 
@@ -28,13 +36,15 @@ export function useStopTunnel() {
   const { t } = useTranslation();
   return useMutation({
     mutationFn: (profileId: string) => stopTunnel(profileId),
-    onSuccess: () => {
+    onSuccess: (_void, profileId) => {
       qc.invalidateQueries({ queryKey: qk.tunnels.all });
-      toast.success(t("profiles.stopped"));
+      const name = findProfileName(qc, profileId);
+      toast.success(t("profiles.stopped", { name }));
     },
-    onError: (e, profileId) =>
-      toast.error(t("profiles.stopFailed",
-        { id: profileId, error: String(e) })),
+    onError: (e, profileId) => {
+      const name = findProfileName(qc, profileId);
+      toast.error(t("profiles.stopFailed", { name, error: String(e) }));
+    },
   });
 }
 
