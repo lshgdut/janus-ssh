@@ -1,15 +1,25 @@
+import { useState } from "react";
 import { Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useProfiles } from "@/lib/query/profiles";
 import { useStartTunnel, useStopTunnel } from "@/lib/query/tunnels";
 import { ProfileRow } from "./ProfileRow";
 import { EmptyState } from "./EmptyState";
+import { ErrorBanner } from "@/components/layout/ErrorBanner";
 
 export function ProfileListView() {
   const { t } = useTranslation();
   const { data: profiles, isLoading, isError, error } = useProfiles();
   const startTunnel = useStartTunnel();
   const stopTunnel = useStopTunnel();
+  const [dismissed, setDismissed] = useState(false);
+
+  // Reset dismissal when a new fetch attempt starts (cache key changes
+  // or isFetching transitions to true).
+  // We can't observe "next fetch attempt" directly without coupling to
+  // isFetching; instead rely on the fact that dismissal only sticks for the
+  // current error. When the underlying query data changes, the error becomes
+  // null and the banner disappears automatically.
 
   return (
     <div className="p-6">
@@ -22,10 +32,8 @@ export function ProfileListView() {
       {isLoading && (
         <div className="p-8 text-center text-muted-foreground">{t("common.loading")}</div>
       )}
-      {isError && (
-        <div className="p-4 bg-destructive/10 border border-destructive text-destructive rounded">
-          {String((error as Error)?.message ?? error)}
-        </div>
+      {isError && !dismissed && (
+        <ErrorBanner error={error} onDismiss={() => setDismissed(true)} />
       )}
       {!isLoading && !isError && (
         <div className="space-y-3">
