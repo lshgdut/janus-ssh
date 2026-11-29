@@ -107,6 +107,16 @@ impl TunnelService {
         // Bump generation BEFORE launching
         let generation = {
             let mut g = self.generations.lock().await;
+            // The user may have asked for a stop while we were on our way
+            // here. The flag is checked **under the same lock as the
+            // generation bump**: a stop that lands between the check and
+            // the spawn must not be undone by a tunnel that comes up
+            // afterwards — the CLI would say "stopped" while the ssh
+            // process runs.
+            if self.user_requested_stop.lock().await.contains(&profile_id) {
+                info!(profile_id = %profile_id, "not starting: the user stopped the tunnel");
+                return Ok(None);
+            }
             let cur = g.get(&profile_id).copied().unwrap_or(0);
             if let Some(expected) = expected_generation {
                 if cur != expected {
@@ -123,6 +133,17 @@ impl TunnelService {
 
         let handle = self.ssh_manager.launch(profile_id, cmd).await?;
         let pid = handle.pid;
+
+        // The same race, one step later: the stop may have landed while
+        // the process was coming up. The check above cannot cover that
+        // window, and a tunnel that comes up after the user asked for it
+        // to stop is exactly the bug this closes — the process we just
+        // started is ours, so it is terminated here.
+        if self.user_requested_stop.lock().await.contains(&profile_id) {
+            info!(profile_id = %profile_id, "the tunnel was stopped while it was starting — killing it");
+            self.ssh_manager.terminate(profile_id).await.ok();
+            return Ok(None);
+        }
 
         // Track managed PID
         if let Some(pid) = pid {
@@ -164,6 +185,8 @@ impl TunnelService {
         let profile_service = self.profile_service.clone();
         let service = Arc::clone(self);
         let pid = handle.pid;
+        // When the process came up — the proxy for how long it lived.
+        let alive_from = std::time::Instant::now();
 
         tokio::spawn(async move {
             while let Some(event) = handle.events.recv().await {
@@ -199,11 +222,19 @@ impl TunnelService {
                                 if user_stopped {
                                     // The user asked for it — a clean stop.
                                     tunnel.mark_stopped(now);
+                                } else if success {
+                                    // It ended by itself, and it ended
+                                    // well. The state is written through
+                                    // the same helper the stop path uses —
+                                    // there is exactly one place that knows
+                                    // what a finished tunnel looks like.
+                                    tunnel.mark_stopped(now);
                                 } else {
-                                    tunnel.state = if success { TunnelState::Stopped } else { TunnelState::Error };
-                                    tunnel.stopped_at = Some(now);
-                                    tunnel.pid = None;
-                                    tunnel.last_error = if !success { Some(format!("ssh exited: code={exit_code:?} signal={signal:?}")) } else { None };
+                                    // It died badly — the reason is kept.
+                                    tunnel.mark_failed(
+                                        now,
+                                        format!("ssh exited: code={exit_code:?} signal={signal:?}"),
+                                    );
                                 }
                             }
                         }
@@ -212,6 +243,13 @@ impl TunnelService {
                         if user_stopped { return; }
 
                         if !success {
+                            // A process that ran for a while was a
+                            // **working** tunnel: the failures that follow
+                            // each other are what the backoff counts. Its
+                            // next failure starts at the first step again.
+                            if alive_from.elapsed() >= WORKING_TUNNEL_THRESHOLD {
+                                reconn.reset_attempts(profile_id).await;
+                            }
                             // The profile may want to be brought back.
                             let profile = { profile_service.read().await.get(&profile_id).await };
                             if let Some(p) = profile {
@@ -264,8 +302,13 @@ impl TunnelService {
         match self.launch(profile_id, Some(generation)).await {
             Ok(Some((handle, generation))) => {
                 self.observe(handle, profile_id, generation);
-                // The backoff starts over for the next failure.
-                self.reconnect.cancel(profile_id).await;
+                // The backoff is **not** reset here. The counter counts the
+                // failures that follow each other: resetting it here would
+                // make every retry wait the *first* step again, and a
+                // server that is down would be retried once a second,
+                // forever. The counter is reset when the user starts the
+                // tunnel by hand, and when a tunnel that worked for a
+                // while dies again.
             }
             // Somebody else got there first, or the profile was disabled in
             // the meantime.
@@ -290,6 +333,14 @@ impl TunnelService {
         self.reconnect.mark_user_stop(profile_id, true).await;
         self.reconnect.cancel(profile_id).await;
 
+        // SIGTERM (and SIGKILL if the process does not go away) — **always**.
+        // The state below may well say "stopped" while a process is on its
+        // way up: a reconnect that is between its checks and its spawn. A
+        // stop that only signals the process it can see would leave that
+        // one running — and the user would be told "stopped" while the
+        // tunnel is up.
+        self.ssh_manager.terminate(profile_id).await?;
+
         // What is the tunnel doing right now?
         let state = { self.tunnels.lock().await.get(&profile_id).map(|t| t.state) };
         match state {
@@ -308,9 +359,6 @@ impl TunnelService {
             Some(_) => {}
         }
 
-        // SIGTERM (and SIGKILL if the process does not go away).
-        self.ssh_manager.terminate(profile_id).await?;
-
         // `Stopping` — unless the process already died while we were
         // signalling it, in which case the observation task has said
         // `Stopped` already.
@@ -324,7 +372,33 @@ impl TunnelService {
         }
 
         // Wait — bounded — for the tunnel to actually stop.
-        self.wait_for_stopped(profile_id).await
+        match self.wait_for_stopped(profile_id).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // The tunnel is stuck: the ssh process did not go away.
+                // Leaving it in `Stopping` would make the CLI's "is it
+                // running?" check — and the daemon's idle watchdog — take
+                // a stuck tunnel for a live one, and a second start would
+                // be refused for good. `Error` says "not running, and here
+                // is why".
+                let now = chrono::Utc::now();
+                {
+                    let mut tunnels = self.tunnels.lock().await;
+                    if let Some(tunnel) = tunnels.get_mut(&profile_id) {
+                        if tunnel.state != TunnelState::Stopped {
+                            tunnel.mark_failed(
+                                now,
+                                format!(
+                                    "the ssh process did not stop within {}ms",
+                                    STOP_TIMEOUT.as_millis()
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Wait for the tunnel to reach `Stopped`.
@@ -341,7 +415,7 @@ impl TunnelService {
             }
             if std::time::Instant::now() >= deadline {
                 return Err(AppError::TunnelStopTimeout {
-                    profile_id: profile_id.to_string(),
+                    profile_ids: profile_id.to_string(),
                     timeout_ms: STOP_TIMEOUT.as_millis() as u64,
                 });
             }
@@ -370,6 +444,7 @@ impl TunnelService {
         // No scheduled reconnect may bring any of them back.
         self.reconnect.cancel_all().await;
 
+        let mut failed: Vec<Uuid> = Vec::new();
         let mut first_error: Option<AppError> = None;
         for id in ids {
             // Only the live ones are stopped — the others keep their
@@ -388,12 +463,26 @@ impl TunnelService {
             if let Err(e) = self.stop(id).await {
                 // One tunnel that refuses to stop must not keep the others
                 // running.
+                failed.push(id);
                 if first_error.is_none() {
                     first_error = Some(e);
                 }
             }
         }
         match first_error {
+            // Every tunnel that refused to stop timed out — the only way
+            // `stop` fails today. The error names **all** of them: the user
+            // has to know which ones are still running (spec §7.2).
+            Some(AppError::TunnelStopTimeout { .. }) => Err(AppError::TunnelStopTimeout {
+                profile_ids: failed
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                timeout_ms: STOP_TIMEOUT.as_millis() as u64,
+            }),
+            // Something else went wrong — that is the more interesting
+            // answer, and it is passed on as it is.
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -405,6 +494,14 @@ impl TunnelService {
 /// The process gets five seconds to answer `SIGTERM`; the wait covers that
 /// plus the handover to the observation task.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long an ssh process has to live to count as a **working** tunnel.
+///
+/// The backoff counts the failures that follow each other. A process that
+/// survived this long was doing its job — the next failure of that tunnel
+/// starts the backoff over instead of continuing to escalate towards the
+/// ceiling.
+const WORKING_TUNNEL_THRESHOLD: Duration = Duration::from_secs(60);
 
 /// How often the tunnel state is checked while waiting for it to stop.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);

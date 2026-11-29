@@ -52,9 +52,15 @@ impl ServicesContainer {
         let profiles = profile_dao.load_all().await?;
         let settings = settings_dao.load().await?;
 
+        // The settings cache is **shared**: the reconnect service reads the
+        // backoff policy out of it, so a policy the user configured is the
+        // policy that is used — and a change to it takes effect on the next
+        // attempt.
+        let settings_cache = Arc::new(RwLock::new(settings.clone()));
+
         let profile_service = Arc::new(RwLock::new(ProfileService::new(profile_dao.clone(), profiles)));
         let settings_service = Arc::new(RwLock::new(SettingsService::new(settings_dao.clone(), settings.clone())));
-        let reconnect_service = Arc::new(ReconnectService::new());
+        let reconnect_service = Arc::new(ReconnectService::new(settings_cache.clone()));
         let managed_pid_service = Arc::new(ManagedPIDService::new(managed_pid_dao.clone()));
         let ssh_config_service = Arc::new(SshConfigService::new());
         let tunnel_service = TunnelService::new(
@@ -75,7 +81,7 @@ impl ServicesContainer {
             managed_pid_service,
             ssh_config_service,
             ssh_manager,
-            settings: Arc::new(RwLock::new(settings)),
+            settings: settings_cache,
         };
 
         info!("ServicesContainer bootstrap complete");

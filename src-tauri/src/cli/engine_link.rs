@@ -346,13 +346,38 @@ async fn spawn_daemon() -> Result<EngineLink, AppError> {
 /// The daemon is normally the same binary in `serve` mode. The override
 /// exists so that a test can point the CLI at a stub instead of
 /// re-executing the test binary itself.
+///
+/// **It has to be an absolute path to a file that exists.** The daemon is
+/// started detached — a new session, no terminal, and it outlives the
+/// CLI — so an override that pointed at a relative path, or at nothing at
+/// all, would start something unexpected (or nothing) and leave the CLI
+/// waiting for a daemon that is never going to register itself.
 pub const DAEMON_BIN_ENV: &str = "JANUS_SSH_DAEMON_BIN";
 
 /// The executable the daemon is started from.
 #[cfg(unix)]
 fn daemon_executable() -> Result<std::path::PathBuf, AppError> {
     match std::env::var(DAEMON_BIN_ENV) {
-        Ok(path) if !path.trim().is_empty() => Ok(std::path::PathBuf::from(path)),
+        Ok(path) if !path.trim().is_empty() => {
+            let path = std::path::PathBuf::from(path.trim());
+            if !path.is_absolute() {
+                return Err(AppError::EngineSpawnFailed {
+                    reason: format!(
+                        "{DAEMON_BIN_ENV} must be an absolute path: {}",
+                        path.display()
+                    ),
+                });
+            }
+            if !path.is_file() {
+                return Err(AppError::EngineSpawnFailed {
+                    reason: format!(
+                        "{DAEMON_BIN_ENV} does not point at a file: {}",
+                        path.display()
+                    ),
+                });
+            }
+            Ok(path)
+        }
         _ => std::env::current_exe().map_err(|e| AppError::EngineSpawnFailed {
             reason: format!("cannot locate the executable: {e}"),
         }),

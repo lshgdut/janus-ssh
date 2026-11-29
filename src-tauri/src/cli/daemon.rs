@@ -210,7 +210,7 @@ mod runtime {
         // can debug.
         let log_path = data_dir.join(crate::logging::DAEMON_LOG_FILE);
         if let Err(e) = crate::logging::install(&log_path) {
-            eprintln!("janus-ssh: cannot open the daemon log {}: {e}", log_path.display());
+            eprintln!("janus-ssh: {e}");
         }
         tracing::info!(log = %log_path.display(), "the daemon is starting");
 
@@ -318,34 +318,40 @@ mod runtime {
     /// detached into its own session (see `engine_link::spawn_daemon`), so
     /// it usually never gets one — but a daemon started by hand in a
     /// terminal should not outlive it.
+    ///
+    /// **Every signal is registered on its own.** A signal that cannot be
+    /// listened for must not take the others down with it: the daemon
+    /// still has to answer `SIGTERM` even when `SIGHUP` is refused.
     async fn wait_for_signal() {
         use tokio::signal::unix::{signal, SignalKind};
 
-        let mut terminate_signal = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot listen for SIGTERM");
-                return;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<&'static str>(4);
+        for (kind, name) in [
+            (SignalKind::terminate(), "SIGTERM"),
+            (SignalKind::interrupt(), "SIGINT"),
+            (SignalKind::hangup(), "SIGHUP"),
+        ] {
+            match signal(kind) {
+                Ok(mut s) => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        s.recv().await;
+                        let _ = tx.send(name).await;
+                    });
+                }
+                Err(e) => {
+                    // One signal is refused — the others still work.
+                    tracing::warn!(error = %e, signal = name, "cannot listen for the signal");
+                }
             }
-        };
-        let mut interrupt_signal = match signal(SignalKind::interrupt()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot listen for SIGINT");
-                return;
-            }
-        };
-        let mut hangup_signal = match signal(SignalKind::hangup()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot listen for SIGHUP");
-                return;
-            }
-        };
-        tokio::select! {
-            _ = terminate_signal.recv() => tracing::info!("SIGTERM — shutting down"),
-            _ = interrupt_signal.recv() => tracing::info!("SIGINT — shutting down"),
-            _ = hangup_signal.recv() => tracing::info!("SIGHUP — shutting down"),
+        }
+        // The senders live in the tasks above; the channel closes when the
+        // last one is gone.
+        drop(tx);
+
+        match rx.recv().await {
+            Some(name) => tracing::info!(signal = name, "shutting down"),
+            None => tracing::warn!("no signal could be listened for"),
         }
     }
 

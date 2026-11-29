@@ -88,6 +88,21 @@ impl Tunnel {
         self.pid = None;
         self.last_error = None;
     }
+
+    /// The tunnel failed: the ssh process died on its own, or it could not
+    /// be stopped in time.
+    ///
+    /// **The one place that writes the failed state** — the same rule as
+    /// [`Tunnel::mark_stopped`]: a caller that hand-writes the fields is a
+    /// caller that will eventually write them wrong (the reason the
+    /// natural-death path used to duplicate `mark_stopped` field by field
+    /// is exactly the kind of copy that goes stale).
+    pub fn mark_failed(&mut self, now: DateTime<Utc>, error: impl Into<String>) {
+        self.state = TunnelState::Error;
+        self.stopped_at = Some(now);
+        self.pid = None;
+        self.last_error = Some(error.into());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -10,6 +10,7 @@
 //! so the subscriber is written by hand. It is deliberately small: one
 //! line per event, no spans, no formatting layers.
 
+use crate::error::AppError;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -22,28 +23,94 @@ use tracing::{Event, Id, Metadata, Subscriber};
 /// The name of the daemon's log file, inside the data directory.
 pub const DAEMON_LOG_FILE: &str = "daemon.log";
 
+/// How big the log file may get before it is rotated.
+///
+/// The daemon writes a handful of lines per lifecycle, so the file grows
+/// very slowly — but "very slowly" is not "never", and a file that only
+/// ever grows is a file that eventually fills the disk.
+pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
 /// Open the log file — appending, so a restart does not lose the history.
+///
+/// The file is **rotated** when it is already bigger than
+/// [`MAX_LOG_BYTES`]: the current one becomes `daemon.log.1` and a fresh
+/// one is started. Only the last one is kept — the daemon's log answers
+/// "what happened recently", it is not an archive.
 pub fn open_log_file(path: &Path) -> std::io::Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    rotate_if_oversized(path);
     OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// Move an oversized log file out of the way.
+///
+/// **Best effort**: a log file that cannot be rotated is still a log file
+/// — the daemon says so and carries on. Failing to open the log at all
+/// would be worse than a log that grows.
+fn rotate_if_oversized(path: &Path) {
+    let size = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        // No file yet — nothing to rotate.
+        Err(_) => return,
+    };
+    if size <= MAX_LOG_BYTES {
+        return;
+    }
+    let backup = path.with_extension("log.1");
+    // The old backup is replaced — only the last one is kept.
+    let _ = std::fs::remove_file(&backup);
+    if let Err(e) = std::fs::rename(path, &backup) {
+        eprintln!(
+            "janus-ssh: cannot rotate the log file {}: {e}",
+            path.display()
+        );
+    }
 }
 
 /// Install the file subscriber as the process's global subscriber.
 ///
-/// Fails only when a subscriber is already installed — the GUI installs
-/// its own — and when the log file cannot be opened. Neither must take the
-/// process down: the caller says what happened on stderr.
-pub fn install(path: &Path) -> Result<(), std::io::Error> {
-    let file = open_log_file(path)?;
+/// Fails when a subscriber is already installed — the GUI installs its
+/// own — and when the log file cannot be opened. Neither must take the
+/// process down: the caller says what happened on stderr, and the log
+/// file itself carries a warning about the failed installation — a daemon
+/// that writes a file nobody ever reads must not do so silently.
+pub fn install(path: &Path) -> Result<(), AppError> {
+    let file = open_log_file(path).map_err(|e| AppError::Io {
+        path: path.display().to_string(),
+        reason: format!("cannot open the daemon log: {e}"),
+    })?;
     let level = level_from_env();
-    // Fails only if a global subscriber is already installed.
-    let _ = tracing::subscriber::set_global_default(FileSubscriber {
+    let subscriber = FileSubscriber {
         file: Arc::new(Mutex::new(file)),
         level,
-    });
+    };
+    // Fails only if a global subscriber is already installed.
+    if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
+        let reason = format!("the tracing subscriber could not be installed: {e}");
+        warn_in_log(path, &reason);
+        return Err(AppError::Io {
+            path: path.display().to_string(),
+            reason,
+        });
+    }
     Ok(())
+}
+
+/// Write a line into the log file.
+///
+/// Used when the subscriber itself could not be installed: the file is
+/// the only place left to say so.
+fn warn_in_log(path: &Path, message: &str) {
+    if let Ok(mut file) = open_log_file(path) {
+        let _ = writeln!(
+            file,
+            "{} WARN  janus_ssh_lib {message}",
+            chrono::Utc::now().to_rfc3339()
+        );
+        let _ = file.flush();
+    }
 }
 
 /// The level the events are filtered at.
