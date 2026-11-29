@@ -177,7 +177,6 @@ const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 mod runtime {
     use super::*;
     use crate::app_paths;
-    use crate::domain::{Tunnel, TunnelState};
     use crate::engine;
     use crate::ipc::endpoint::{Endpoint, ENDPOINT_VERSION};
     use crate::ipc::lock::EngineLock;
@@ -204,6 +203,16 @@ mod runtime {
     async fn serve_inner(idle_timeout_secs: u64) -> Result<(), AppError> {
         let data_dir = app_paths::app_data_dir();
         let run_dir = app_paths::run_dir();
+
+        // The daemon has no terminal: its stdout and stderr are redirected
+        // to the log file. Without a subscriber every `tracing` event would
+        // be dropped — and a daemon that fails silently is a daemon nobody
+        // can debug.
+        let log_path = data_dir.join(crate::logging::DAEMON_LOG_FILE);
+        if let Err(e) = crate::logging::install(&log_path) {
+            eprintln!("janus-ssh: cannot open the daemon log {}: {e}", log_path.display());
+        }
+        tracing::info!(log = %log_path.display(), "the daemon is starting");
 
         // Only one engine owner at a time. The lock is held for the
         // daemon's whole lifetime — including the cleanup below — so a
@@ -285,7 +294,7 @@ mod runtime {
             loop {
                 tokio::time::sleep(POLL_INTERVAL).await;
                 let tunnels = services.tunnel_service.list().await;
-                if tunnels.iter().any(is_active) {
+                if tunnels.iter().any(crate::cli::tunnel_is_running) {
                     idle_since = std::time::Instant::now();
                 } else if idle_since.elapsed() >= idle_timeout {
                     let _ = shutdown_tx.send(true);
@@ -293,18 +302,6 @@ mod runtime {
                 }
             }
         });
-    }
-
-    /// Is this tunnel one the daemon is actively supervising?
-    ///
-    /// A tunnel that failed (`Error`) or that the user stopped (`Stopping`,
-    /// `Stopped`) is not: its ssh process is gone, or on its way out. Only a
-    /// live one keeps the daemon busy.
-    fn is_active(tunnel: &Tunnel) -> bool {
-        matches!(
-            tunnel.state,
-            TunnelState::Starting | TunnelState::Running | TunnelState::Reconnecting
-        )
     }
 
     /// Stop the tunnels and exit when the process is asked to terminate.
@@ -315,7 +312,12 @@ mod runtime {
         });
     }
 
-    /// Wait for `SIGTERM` or `SIGINT`.
+    /// Wait for `SIGTERM`, `SIGINT` or `SIGHUP`.
+    ///
+    /// `SIGHUP` is the "the terminal went away" signal. The daemon is
+    /// detached into its own session (see `engine_link::spawn_daemon`), so
+    /// it usually never gets one — but a daemon started by hand in a
+    /// terminal should not outlive it.
     async fn wait_for_signal() {
         use tokio::signal::unix::{signal, SignalKind};
 
@@ -333,9 +335,17 @@ mod runtime {
                 return;
             }
         };
+        let mut hangup_signal = match signal(SignalKind::hangup()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot listen for SIGHUP");
+                return;
+            }
+        };
         tokio::select! {
-            _ = terminate_signal.recv() => {}
-            _ = interrupt_signal.recv() => {}
+            _ = terminate_signal.recv() => tracing::info!("SIGTERM — shutting down"),
+            _ = interrupt_signal.recv() => tracing::info!("SIGINT — shutting down"),
+            _ = hangup_signal.recv() => tracing::info!("SIGHUP — shutting down"),
         }
     }
 
