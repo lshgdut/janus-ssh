@@ -30,6 +30,16 @@ fn the_host_commands_read_the_ssh_config() {
 /// 名字里带着一串随机字符：它不会撞上任何真实机器的 config。
 const NO_SUCH_ALIAS: &str = "janus-ssh-no-such-alias-4f2a9c";
 
+/// 这台机器的 SSH config —— 没有就是 `None`。
+///
+/// `host` 读的是本机的配置，所以"这个 alias 不在配置里"和"这台机器
+/// 压根没有配置"是两回事，测试要分开说。
+fn ssh_config() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let path = std::path::PathBuf::from(home).join(".ssh/config");
+    path.is_file().then_some(path)
+}
+
 #[test]
 fn an_alias_that_the_config_does_not_define_is_its_own_error() {
     // "这个 alias 不存在"和"这个 host 不可达"是两回事：拼错的 alias
@@ -37,17 +47,32 @@ fn an_alias_that_the_config_does_not_define_is_its_own_error() {
     // "不可达"报出来 —— 脚本分不出自己拼错了还是机器真的挂了。
     let outcome = run_argv(&["host", "test", NO_SUCH_ALIAS]);
     assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
-    assert!(
-        outcome.stderr.contains("unknown host alias"),
-        "stderr: {}",
-        outcome.stderr
-    );
-    assert!(
-        !outcome.stderr.contains("unreachable"),
-        "stderr: {}",
-        outcome.stderr
-    );
-    assert_eq!(outcome.kind.as_deref(), Some("SshHostUnknown"));
+
+    match ssh_config() {
+        // 有配置：这个名字就是不在里面。
+        Some(_) => {
+            assert!(
+                outcome.stderr.contains("unknown host alias"),
+                "stderr: {}",
+                outcome.stderr
+            );
+            assert!(
+                !outcome.stderr.contains("unreachable"),
+                "stderr: {}",
+                outcome.stderr
+            );
+            assert_eq!(outcome.kind.as_deref(), Some("SshHostUnknown"));
+        }
+        // 没有配置：没有东西可比对，答案不能是"你拼错了"。
+        None => {
+            assert!(
+                outcome.stderr.contains("no SSH config"),
+                "stderr: {}",
+                outcome.stderr
+            );
+            assert_eq!(outcome.kind.as_deref(), Some("SshConfigMissing"));
+        }
+    }
 }
 
 #[test]
@@ -55,12 +80,20 @@ fn an_unknown_alias_is_reported_as_json_too() {
     let outcome = run_argv(&["host", "test", NO_SUCH_ALIAS, "--json"]);
     assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
     let parsed: serde_json::Value = serde_json::from_str(outcome.stderr.trim()).unwrap();
-    assert_eq!(parsed["error"]["kind"], "SshHostUnknown");
+    let kind = parsed["error"]["kind"].as_str().unwrap();
+    assert!(
+        kind == "SshHostUnknown" || kind == "SshConfigMissing",
+        "kind: {kind}"
+    );
     assert!(
         parsed["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("unknown host alias"),
+            .contains("unknown host alias")
+            || parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no SSH config"),
         "stderr: {}",
         outcome.stderr
     );

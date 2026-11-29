@@ -155,6 +155,22 @@ fn the_settings_commands_without_an_engine() {
         set.stdout
     );
 
+    // --- ssh.resolve_includes：存了，但也没人读它 ---
+    // Include 指令永远会被跟随，所以存下来的 false 是个会撒谎的设置 ——
+    // 命令必须说出来。
+    let set = run_argv(&["settings", "set", "ssh.resolve_includes=false"]);
+    assert_eq!(set.exit_code, 0, "stderr: {}", set.stderr);
+    assert!(
+        set.stdout.contains("ssh.resolve_includes"),
+        "stdout: {}",
+        set.stdout
+    );
+    assert!(
+        set.stdout.contains("nothing reads it yet"),
+        "stdout: {}",
+        set.stdout
+    );
+
     // --- set 数值与 null ---
     let set = run_argv(&[
         "settings",

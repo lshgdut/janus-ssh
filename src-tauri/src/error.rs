@@ -29,6 +29,19 @@ pub enum AppError {
     #[error("SSH host '{alias}' not in ~/.ssh/config")]
     SshHostUnknown { alias: String },
 
+    /// There is no SSH config to read.
+    ///
+    /// A different answer from [`AppError::SshHostUnknown`]: that one says
+    /// "the config does not have that name", this one says "there is no
+    /// config" — the machine has no `~/.ssh/config` to ask.
+    #[error("no SSH config found at {path}")]
+    SshConfigMissing { path: String },
+
+    /// The environment has no `HOME`, so `~` has nothing to expand
+    /// against and no SSH config can be found.
+    #[error("HOME is not set, so there is no SSH config to read")]
+    SshHomeUnset,
+
     #[error("Failed to resolve SSH host '{alias}': {reason}")]
     SshConfigResolutionFailed { alias: String, reason: String },
 
