@@ -1,0 +1,132 @@
+//! CLI 骨架：入口分流、表格渲染、目标定位。
+
+use janus_ssh_lib::cli::output::{json_line, render_table};
+use janus_ssh_lib::cli::resolve::resolve_target;
+use janus_ssh_lib::domain::{Behavior, Profile};
+
+fn profile(name: &str) -> Profile {
+    Profile {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        ssh_host_alias: "example".into(),
+        forwards: vec![],
+        behavior: Behavior::default(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn no_args_is_not_a_cli_invocation() {
+    assert!(!janus_ssh_lib::cli::is_cli_invocation(&["janus-ssh".to_string()]));
+}
+
+#[test]
+fn known_subcommands_are_cli_invocations() {
+    for cmd in ["profile", "tunnel", "settings", "host", "daemon", "serve"] {
+        let argv = vec!["janus-ssh".to_string(), cmd.to_string()];
+        assert!(
+            janus_ssh_lib::cli::is_cli_invocation(&argv),
+            "{cmd} should be a CLI command"
+        );
+    }
+}
+
+#[test]
+fn flags_are_cli_invocations() {
+    let argv = vec!["janus-ssh".to_string(), "--help".to_string()];
+    assert!(janus_ssh_lib::cli::is_cli_invocation(&argv));
+    let argv = vec!["janus-ssh".to_string(), "--version".to_string()];
+    assert!(janus_ssh_lib::cli::is_cli_invocation(&argv));
+}
+
+#[test]
+fn table_renders_columns() {
+    let out = render_table(
+        &["NAME", "ALIAS"],
+        &[vec!["alpha".to_string(), "example".to_string()]],
+    );
+    assert!(out.contains("NAME"));
+    assert!(out.contains("ALIAS"));
+    assert!(out.contains("alpha"));
+    assert!(out.contains("example"));
+}
+
+#[test]
+fn json_line_is_one_line() {
+    let text = json_line(&serde_json::json!({ "a": 1 }));
+    assert!(!text.contains('\n'));
+    assert_eq!(text, "{\"a\":1}");
+}
+
+#[test]
+fn resolve_by_name_and_by_id() {
+    let p = profile("alpha");
+    let by_name = resolve_target(std::slice::from_ref(&p), "alpha").unwrap();
+    assert_eq!(by_name, p.id);
+    let by_id = resolve_target(std::slice::from_ref(&p), &p.id.to_string()).unwrap();
+    assert_eq!(by_id, p.id);
+}
+
+#[test]
+fn resolve_rejects_unknown_target() {
+    let p = profile("alpha");
+    let err = resolve_target(std::slice::from_ref(&p), "nope").unwrap_err();
+    assert!(err.contains("not found"), "got: {err}");
+}
+
+#[test]
+fn help_and_version_succeed_on_stdout() {
+    for flag in ["--help", "--version"] {
+        let outcome = janus_ssh_lib::cli::run(vec!["janus-ssh".to_string(), flag.to_string()]);
+        assert_eq!(outcome.exit_code, 0, "{flag} should succeed");
+        assert!(outcome.stderr.is_empty(), "{flag} should not write to stderr");
+        assert!(!outcome.stdout.is_empty(), "{flag} should print to stdout");
+    }
+    let help = janus_ssh_lib::cli::run(vec!["janus-ssh".to_string(), "--help".to_string()]);
+    assert!(help.stdout.contains("Usage: janus-ssh"));
+}
+
+#[test]
+fn a_wrong_invocation_is_a_usage_error() {
+    let outcome = janus_ssh_lib::cli::run(vec![
+        "janus-ssh".to_string(),
+        "profile".to_string(),
+        "bogus".to_string(),
+    ]);
+    assert_eq!(outcome.exit_code, 2);
+    assert!(outcome.stdout.is_empty());
+    assert!(
+        outcome.stderr.contains("unrecognized subcommand"),
+        "got: {}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn profiles_table_lists_every_profile() {
+    let mut p = profile("alpha");
+    p.forwards = vec![janus_ssh_lib::domain::PortForward {
+        id: uuid::Uuid::new_v4(),
+        local_host: "127.0.0.1".into(),
+        local_port: 8080,
+        remote_host: "127.0.0.1".into(),
+        remote_port: 80,
+        label: None,
+    }];
+    let table = janus_ssh_lib::cli::profiles_table(std::slice::from_ref(&p));
+    assert!(table.contains("NAME"));
+    assert!(table.contains("alpha"));
+    assert!(table.contains("127.0.0.1:8080:127.0.0.1:80"));
+    assert!(table.contains(&p.id.to_string()));
+}
+
+#[test]
+fn profiles_json_is_parseable() {
+    let p = profile("alpha");
+    let text = janus_ssh_lib::cli::profiles_json(std::slice::from_ref(&p));
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 1);
+    assert_eq!(parsed[0]["name"], "alpha");
+    assert_eq!(parsed[0]["ssh_host_alias"], "example");
+}

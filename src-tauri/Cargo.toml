@@ -31,6 +31,9 @@ tauri-plugin-store = { version = "2.1", optional = true }
 tauri-plugin-dialog = { version = "2.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# CLI 命令树解析（cli/command.rs）。只依赖 derive feature —— CLI 模块必须
+# Tauri-free，`--no-default-features` 下也要能编译。
+clap = { version = "4", features = ["derive"] }
 # 唯一的数据目录解析入口（app_paths.rs）——GUI / 守护进程 / CLI 共用。
 # 用 "7" 而不是 "6"：Tauri 依赖树里已经有 dirs 7.0.0，"6" 会让依赖树里
 # 同时存在两个 dirs 副本（行为等价，但重复）。
