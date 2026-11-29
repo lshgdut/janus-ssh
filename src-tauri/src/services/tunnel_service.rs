@@ -13,6 +13,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 /// TunnelService — tunnel lifecycle orchestrator. Mirrors Swift engine `TunnelService`.
+///
+/// **The locks are taken in one order only**: `tunnels` → `generations` →
+/// `user_requested_stop`. No path takes them the other way round, so no
+/// two of them can wait for each other.
 pub struct TunnelService {
     profile_service: Arc<RwLock<ProfileService>>,
     ssh_manager: Arc<dyn SshProcessManaging>,
@@ -23,6 +27,10 @@ pub struct TunnelService {
     tunnels: Arc<Mutex<HashMap<Uuid, Tunnel>>>,
     /// Per-profile "generation" counter — incremented at start. Observation tasks
     /// check this in handleProcessExit to drop stale events from previous processes.
+    ///
+    /// The generation names the **live process** of a profile: it moves
+    /// when a process is started, and it moves **back** when a launch
+    /// fails and no process was created.
     generations: Arc<Mutex<HashMap<Uuid, u64>>>,
     /// Set of profile IDs whose user explicitly requested stop. Observation
     /// tasks early-return when this contains the profile.
@@ -61,6 +69,25 @@ impl TunnelService {
     /// The `&Arc<Self>` is what lets the observation task restart the tunnel
     /// by itself when the ssh process dies (see [`TunnelService::reconnect`]).
     pub async fn start(self: &Arc<Self>, profile_id: Uuid) -> Result<(), AppError> {
+        // **A tunnel that is up is not started again.**
+        //
+        // A second ssh process would orphan the first one: the launch
+        // bumps the generation, the first observation task drops every
+        // event of the live process from then on, and the process keeps
+        // running with nobody watching it (spec §7.2, risk R8). The CLI
+        // has the same guard — the GUI/API path did not, and the
+        // `Reconnecting` state made the path reachable.
+        //
+        // A tunnel that is **reconnecting** is a different case: its
+        // process is gone and its retry is waiting. The user asked for
+        // the tunnel to be up, so it is started — the pending retry
+        // loses the generation check and does not spawn a second
+        // process.
+        if let Some(pid) = self.live_pid(&profile_id).await {
+            let name = self.profile_name(&profile_id).await;
+            return Err(AppError::ProfileAlreadyRunning { name, pid });
+        }
+
         // Defense-in-depth: clear stale user_stop flag
         self.reconnect.mark_user_stop(profile_id, false).await;
         self.user_requested_stop.lock().await.remove(&profile_id);
@@ -79,6 +106,40 @@ impl TunnelService {
             LaunchOutcome::Superseded => {}
         }
         Ok(())
+    }
+
+    /// The pid of a **live** ssh process of this profile — `None` when
+    /// there is none.
+    ///
+    /// A dead pid does not count: the tunnel's state can lag behind
+    /// reality (the observation task only learns that the ssh process
+    /// died when the process manager reports the exit), and a start must
+    /// not be blocked by a process that is not there any more. What the
+    /// check really protects against is a *live* ssh process being
+    /// orphaned by a second start — the same rule the CLI applies
+    /// (spec §7.2, risk R8).
+    async fn live_pid(&self, profile_id: &Uuid) -> Option<i32> {
+        let pid = {
+            let tunnels = self.tunnels.lock().await;
+            let tunnel = tunnels.get(profile_id)?;
+            if !matches!(tunnel.state, TunnelState::Running | TunnelState::Stopping) {
+                return None;
+            }
+            tunnel.pid?
+        };
+        if crate::posix::process_is_alive(pid) {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    /// The name of a profile — its id when the profile is gone.
+    async fn profile_name(&self, profile_id: &Uuid) -> String {
+        let profile = { self.profile_service.read().await.get(profile_id).await };
+        profile
+            .map(|p| p.name)
+            .unwrap_or_else(|| profile_id.to_string())
     }
 
     /// Launch the ssh process of a profile.
@@ -139,7 +200,26 @@ impl TunnelService {
             next
         };
 
-        let handle = self.ssh_manager.launch(profile_id, cmd).await?;
+        let handle = match self.ssh_manager.launch(profile_id, cmd).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                // **The generation goes back.** The generation names the
+                // live process of a profile — and no process was
+                // started. A generation that stayed bumped would strand
+                // the tunnel: the retry that is waiting for it would
+                // find a generation that is not its own, and would give
+                // up on a tunnel that is still waiting to come back.
+                //
+                // The rollback is **conditional**: a launch that came
+                // along in the meantime owns the profile now, and its
+                // generation must not be undone.
+                let mut g = self.generations.lock().await;
+                if g.get(&profile_id) == Some(&generation) {
+                    g.insert(profile_id, generation.saturating_sub(1));
+                }
+                return Err(e);
+            }
+        };
         let pid = handle.pid;
 
         // The same race, one step later: the stop may have landed while
@@ -249,6 +329,28 @@ impl TunnelService {
                         // The state.
                         {
                             let mut t = tunnels.lock().await;
+                            // **The generation is checked again, here.**
+                            //
+                            // The plan above awaited — the profile
+                            // service, the reconnect service — and a
+                            // manual start that landed in that window
+                            // has already written `Running`. Writing
+                            // `Reconnecting` over it would clear the pid
+                            // of a live process: the tunnel would say
+                            // it is waiting for a retry that nobody is
+                            // going to make, while its ssh process keeps
+                            // forwarding ports. Nothing would ever
+                            // converge it either — the new observation
+                            // task has no events to write.
+                            //
+                            // The check is **inside** the lock, right
+                            // before the write: a check that is made
+                            // earlier is a check that can be stale.
+                            let current = generations.lock().await.get(&profile_id).copied().unwrap_or(0);
+                            if current != generation {
+                                info!(profile_id = %profile_id, "the tunnel was restarted while the state was being decided — not writing");
+                                return;
+                            }
                             if let Some(tunnel) = t.get_mut(&profile_id) {
                                 if user_stopped || tunnel.state == TunnelState::Stopping {
                                     // The user asked for it — and the
@@ -340,10 +442,40 @@ impl TunnelService {
     /// promises a retry that is not on its way is a lie — and the
     /// daemon's idle watchdog would believe it and keep a daemon alive
     /// for a tunnel that is never coming back.
-    async fn give_up(&self, profile_id: Uuid, reason: impl Into<String>) {
+    ///
+    /// **The terminal state may only be written to the tunnel that was
+    /// waiting for this very retry.** Two things have to hold, and they
+    /// are checked under the same lock as the write — a check that is
+    /// made earlier is a check that can be stale:
+    ///
+    /// - the **generation** is the one the retry was armed with: a
+    ///   newer launch owns the profile now, and its state is not ours
+    ///   to write;
+    /// - the tunnel still says **`Reconnecting`**: that is the state the
+    ///   armed retry left it in. A tunnel that says `Running` has a
+    ///   live ssh process, a tunnel that says `Stopped` was stopped by
+    ///   the user — writing `Error` over either of them would report a
+    ///   tunnel that is down while its process is alive and still
+    ///   forwarding ports. The daemon's idle watchdog would believe
+    ///   the tunnel, walk away from it — and take the ssh process with
+    ///   it.
+    async fn give_up(&self, profile_id: Uuid, generation: u64, reason: impl Into<String>) {
         let mut tunnels = self.tunnels.lock().await;
+        let generations = self.generations.lock().await;
+        if generations.get(&profile_id).copied() != Some(generation) {
+            info!(profile_id = %profile_id, "not giving up: the tunnel was restarted in the meantime");
+            return;
+        }
         if let Some(tunnel) = tunnels.get_mut(&profile_id) {
-            tunnel.mark_failed(chrono::Utc::now(), reason);
+            if tunnel.state == TunnelState::Reconnecting {
+                tunnel.mark_failed(chrono::Utc::now(), reason);
+            } else {
+                info!(
+                    profile_id = %profile_id,
+                    state = ?tunnel.state,
+                    "not giving up: the tunnel is not waiting for a retry any more"
+                );
+            }
         }
     }
 
@@ -354,76 +486,122 @@ impl TunnelService {
     /// - the user has not stopped it in the meantime,
     /// - the profile still exists, is enabled and still wants reconnects,
     /// - its generation has not moved — somebody else has not restarted it.
+    ///
+    /// **The chain is a loop, not a task per attempt.** A launch that
+    /// failed for a reason that may pass (the ssh config could not be
+    /// resolved) is followed by another attempt, with the next backoff
+    /// step — and the loop keeps the whole chain in one task. Spawning
+    /// the next attempt from here would make this function recursive,
+    /// and the compiler cannot prove that such a task is `Send` — which
+    /// is exactly what a task has to be.
     async fn reconnect(self: &Arc<Self>, profile_id: Uuid, generation: u64, after_ms: u64) {
-        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+        let mut after_ms = after_ms;
+        loop {
+            tokio::time::sleep(Duration::from_millis(after_ms)).await;
 
-        if self.user_requested_stop.lock().await.contains(&profile_id) {
-            info!(profile_id = %profile_id, "auto-reconnect cancelled: the user stopped the tunnel");
-            return;
-        }
-
-        let profile = { self.profile_service.read().await.get(&profile_id).await };
-        let Some(profile) = profile else {
-            // The profile is gone — there is nothing to reconnect to.
-            self.give_up(profile_id, "the profile is gone").await;
-            return;
-        };
-        if !profile.behavior.enabled {
-            self.give_up(profile_id, "the profile is disabled").await;
-            return;
-        }
-        if !profile.behavior.auto_reconnect {
-            self.give_up(profile_id, "auto-reconnect is off").await;
-            return;
-        }
-
-        // Only a tunnel that is still down may be brought back.
-        //
-        // `Reconnecting` counts: that is the state a tunnel is in while
-        // it waits for this very attempt.
-        let state = { self.tunnels.lock().await.get(&profile_id).map(|t| t.state) };
-        if !matches!(
-            state,
-            Some(TunnelState::Error) | Some(TunnelState::Reconnecting)
-        ) {
-            info!(profile_id = %profile_id, "auto-reconnect cancelled: the tunnel is not down any more");
-            return;
-        }
-
-        info!(profile = %profile.name, "auto-reconnect starting");
-        match self.launch(profile_id, Some(generation)).await {
-            Ok(LaunchOutcome::Started { handle, generation }) => {
-                self.observe(handle, profile_id, generation);
-                // The backoff is **not** reset here. The counter counts the
-                // failures that follow each other: resetting it here would
-                // make every retry wait the *first* step again, and a
-                // server that is down would be retried once a second,
-                // forever. The counter is reset when the user starts the
-                // tunnel by hand, and when a tunnel that worked for a
-                // while dies again.
+            if self.user_requested_stop.lock().await.contains(&profile_id) {
+                info!(profile_id = %profile_id, "auto-reconnect cancelled: the user stopped the tunnel");
+                return;
             }
-            // Somebody else got there first — their ssh process is the
-            // live one.
-            Ok(LaunchOutcome::Superseded) => {}
-            // The user stopped it while it was starting — the stop path
-            // owns the state.
-            Ok(LaunchOutcome::Stopped) => {}
-            // The profile was disabled in the meantime.
-            Ok(LaunchOutcome::Disabled) => {
-                self.give_up(profile_id, "the profile is disabled").await;
+
+            let profile = { self.profile_service.read().await.get(&profile_id).await };
+            let Some(profile) = profile else {
+                // The profile is gone — there is nothing to reconnect to.
+                self.give_up(profile_id, generation, "the profile is gone").await;
+                return;
+            };
+            if !profile.behavior.enabled {
+                self.give_up(profile_id, generation, "the profile is disabled").await;
+                return;
             }
-            Err(e) => {
-                warn!(profile = %profile.name, error = %e, "auto-reconnect failed");
-                // The tunnel did not come up, and **no retry is armed**:
-                // the launch itself failed — the ssh binary is missing,
-                // the ssh config is broken. That is not "the server is
-                // down"; retrying it would only produce the same answer.
-                // The reason is what the user needs to see.
-                self.give_up(
-                    profile_id,
-                    format!("the ssh process could not be started: {e}"),
-                )
-                .await;
+            if !profile.behavior.auto_reconnect {
+                self.give_up(profile_id, generation, "auto-reconnect is off").await;
+                return;
+            }
+
+            // Only a tunnel that is still down may be brought back.
+            //
+            // `Reconnecting` counts: that is the state a tunnel is in while
+            // it waits for this very attempt.
+            let state = { self.tunnels.lock().await.get(&profile_id).map(|t| t.state) };
+            if !matches!(
+                state,
+                Some(TunnelState::Error) | Some(TunnelState::Reconnecting)
+            ) {
+                info!(profile_id = %profile_id, "auto-reconnect cancelled: the tunnel is not down any more");
+                return;
+            }
+
+            info!(profile = %profile.name, "auto-reconnect starting");
+            match self.launch(profile_id, Some(generation)).await {
+                Ok(LaunchOutcome::Started { handle, generation }) => {
+                    self.observe(handle, profile_id, generation);
+                    // The backoff is **not** reset here. The counter counts the
+                    // failures that follow each other: resetting it here would
+                    // make every retry wait the *first* step again, and a
+                    // server that is down would be retried once a second,
+                    // forever. The counter is reset when the user starts the
+                    // tunnel by hand, and when a tunnel that worked for a
+                    // while dies again.
+                    return;
+                }
+                // Somebody else got there first — their ssh process is the
+                // live one.
+                Ok(LaunchOutcome::Superseded) => return,
+                // The user stopped it while it was starting — the stop path
+                // owns the state.
+                Ok(LaunchOutcome::Stopped) => return,
+                // The profile was disabled in the meantime.
+                Ok(LaunchOutcome::Disabled) => {
+                    self.give_up(profile_id, generation, "the profile is disabled").await;
+                    return;
+                }
+                Err(e) => {
+                    warn!(profile = %profile.name, error = %e, "auto-reconnect failed");
+                    match &e {
+                        // **The ssh config could not be resolved.** A
+                        // half-written `~/.ssh/config`, an `Include` that
+                        // matches nothing, a host that is being edited —
+                        // those are **temporary**. Giving up here would
+                        // strand a tunnel that is perfectly fine; it gets
+                        // the normal backoff and tries again.
+                        AppError::SshConfigResolutionFailed { .. } => {
+                            match self.reconnect.next_attempt(profile_id).await {
+                                Some(next_ms) => {
+                                    info!(
+                                        profile = %profile.name,
+                                        "the ssh config could not be resolved — the tunnel tries again"
+                                    );
+                                    after_ms = next_ms;
+                                    continue;
+                                }
+                                None => {
+                                    self.give_up(
+                                        profile_id,
+                                        generation,
+                                        format!("the ssh config could not be resolved: {e}"),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        }
+                        // **The ssh process could not be started at all**:
+                        // the binary is missing, the spawn was refused.
+                        // Retrying it would only produce the same answer —
+                        // that is not "the server is down". The reason is
+                        // what the user needs to see.
+                        _ => {
+                            self.give_up(
+                                profile_id,
+                                generation,
+                                format!("the ssh process could not be started: {e}"),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
             }
         }
     }

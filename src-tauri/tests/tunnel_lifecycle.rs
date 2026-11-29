@@ -908,18 +908,281 @@ async fn a_tunnel_that_is_waiting_for_its_retry_says_reconnecting() {
     std::env::remove_var("JANUS_SSH_BIN");
 }
 
+/// Disable a profile — the user turns the tunnel off in the GUI.
+async fn disable_profile(
+    engine: &janus_ssh_lib::services::services_container::ServicesContainer,
+    profile_id: Uuid,
+) {
+    let profile = {
+        let mut profile = engine
+            .profile_service
+            .read()
+            .await
+            .get(&profile_id)
+            .await
+            .expect("the profile is loaded");
+        profile.behavior.enabled = false;
+        profile
+    };
+    engine
+        .profile_service
+        .write()
+        .await
+        .update(profile)
+        .await
+        .expect("the profile is saved");
+}
+
+/// A retry that wakes up after the tunnel was restarted must not close
+/// the live tunnel out.
+///
+/// The sequence, step by step:
+///
+/// 1. the ssh process dies — the tunnel is `Reconnecting` and a retry is
+///    armed,
+/// 2. the user starts the tunnel again (the GUI/API path) — a new ssh
+///    process, a new generation, the state `Running`,
+/// 3. the user disables the profile,
+/// 4. the armed retry wakes up — the profile is disabled, so the retry
+///    chain is over and the tunnel has to be closed out.
+///
+/// Step 4 must **not** write `Error` over the tunnel that step 2
+/// brought up. The ssh process is alive and forwarding ports, and a
+/// tunnel that says `Error` looks idle to the daemon's idle watchdog —
+/// which would then shut the daemon down and take the ssh process with
+/// it. That is the "the tunnel dies silently" bug, in a new coat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_that_wakes_up_after_a_restart_does_not_close_the_live_tunnel() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, log) = fake_ssh(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+    // A long enough first delay: the restart and the profile change have
+    // to land while the retry is waiting.
+    write_settings(
+        dir.path(),
+        serde_json::json!({
+            "initial_delay_ms": 3000,
+            "multiplier": 2.0,
+            "max_delay_ms": 30000,
+            "max_attempts": null,
+        }),
+    );
+
+    let profile_id = write_profile(dir.path(), "demo", true);
+    let engine = engine::bootstrap(dir.path()).await.unwrap();
+
+    engine.tunnel_service.start(profile_id).await.unwrap();
+    let first = engine.tunnel_service.get(&profile_id).await.unwrap();
+    let first_pid = first.pid.expect("a running tunnel has a pid");
+    assert_eq!(
+        wait_for_start_count(&log, 1, Duration::from_secs(10)).await,
+        1,
+        "the fake ssh started once"
+    );
+
+    // (1) The ssh process dies: the tunnel waits for its retry.
+    kill(first_pid);
+    wait_for_state(&engine, profile_id, Duration::from_secs(5), |t| {
+        t.state == TunnelState::Reconnecting
+    })
+    .await
+    .expect("the tunnel is reconnecting");
+
+    // (2) The user starts the tunnel again.
+    engine.tunnel_service.start(profile_id).await.unwrap();
+    let restarted = wait_for_state(&engine, profile_id, Duration::from_secs(5), |t| {
+        t.state == TunnelState::Running && t.pid.is_some()
+    })
+    .await
+    .expect("the tunnel is running again");
+    let second_pid = restarted.pid.unwrap();
+    assert_ne!(second_pid, first_pid, "a new ssh process");
+    assert_eq!(
+        wait_for_start_count(&log, 2, Duration::from_secs(10)).await,
+        2,
+        "the tunnel was started again"
+    );
+
+    // (3) The user disables the profile.
+    disable_profile(&engine, profile_id).await;
+
+    // (4) The armed retry wakes up — well past its three-second delay.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    // The live tunnel is untouched.
+    let after = engine.tunnel_service.get(&profile_id).await.unwrap();
+    assert_eq!(
+        after.state, TunnelState::Running,
+        "the live tunnel was closed out: {after:?}"
+    );
+    assert_eq!(
+        after.pid,
+        Some(second_pid),
+        "the live tunnel kept its pid: {after:?}"
+    );
+    assert!(
+        after.last_error.is_none(),
+        "the live tunnel has no error: {after:?}"
+    );
+    assert!(
+        process_is_alive(second_pid),
+        "the ssh process is still running"
+    );
+    assert!(
+        janus_ssh_lib::cli::tunnel_is_running(&after),
+        "the tunnel counts as running: {after:?}"
+    );
+    assert_eq!(
+        start_count(&log),
+        2,
+        "the stale retry did not start a third ssh process"
+    );
+
+    engine.tunnel_service.stop(profile_id).await.unwrap();
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
+/// A tunnel that is waiting for its retry **and** whose profile is turned
+/// off is closed out.
+///
+/// The counterpart of the test above: the terminal state has to be
+/// written when the retry really is the last one — otherwise the tunnel
+/// would promise a retry that is not on its way, and the daemon's idle
+/// watchdog would keep a daemon alive for a tunnel that is never coming
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_whose_profile_is_disabled_while_it_waits_is_closed_out() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, log) = fake_ssh(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+    // A delay long enough for the profile change to land while the retry
+    // is waiting.
+    write_settings(
+        dir.path(),
+        serde_json::json!({
+            "initial_delay_ms": 2000,
+            "multiplier": 2.0,
+            "max_delay_ms": 30000,
+            "max_attempts": null,
+        }),
+    );
+
+    let profile_id = write_profile(dir.path(), "demo", true);
+    let engine = engine::bootstrap(dir.path()).await.unwrap();
+
+    engine.tunnel_service.start(profile_id).await.unwrap();
+    let pid = engine
+        .tunnel_service
+        .get(&profile_id)
+        .await
+        .unwrap()
+        .pid
+        .expect("a running tunnel has a pid");
+    assert_eq!(
+        wait_for_start_count(&log, 1, Duration::from_secs(10)).await,
+        1,
+        "the fake ssh started once"
+    );
+
+    // The ssh process dies: the tunnel waits for its retry.
+    kill(pid);
+    wait_for_state(&engine, profile_id, Duration::from_secs(5), |t| {
+        t.state == TunnelState::Reconnecting
+    })
+    .await
+    .expect("the tunnel is reconnecting");
+
+    // The user turns the profile off — the retry chain is over.
+    disable_profile(&engine, profile_id).await;
+
+    let closed = wait_for_state(&engine, profile_id, Duration::from_secs(15), |t| {
+        t.state == TunnelState::Error
+    })
+    .await
+    .expect("the tunnel was closed out");
+    assert_eq!(
+        closed.last_error.as_deref(),
+        Some("the profile is disabled"),
+        "the reason says why: {closed:?}"
+    );
+    assert!(closed.pid.is_none(), "a closed out tunnel has no pid: {closed:?}");
+
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
+/// A tunnel that is up is not started again.
+///
+/// The second ssh process would orphan the first one: the launch bumps
+/// the generation, the first observation task drops every event of the
+/// live process from then on — and the process keeps running with
+/// nobody watching it (spec §7.2, risk R8). The CLI has this guard; the
+/// GUI/API path did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starting_a_running_tunnel_is_refused() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, log) = fake_ssh(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+
+    let profile_id = write_profile(dir.path(), "demo", false);
+    let engine = engine::bootstrap(dir.path()).await.unwrap();
+
+    engine.tunnel_service.start(profile_id).await.unwrap();
+    let first = engine.tunnel_service.get(&profile_id).await.unwrap();
+    assert_eq!(first.state, TunnelState::Running);
+    let first_pid = first.pid.expect("a running tunnel has a pid");
+    assert_eq!(
+        wait_for_start_count(&log, 1, Duration::from_secs(10)).await,
+        1,
+        "the fake ssh started once"
+    );
+
+    // The second start is refused — and says which tunnel it is.
+    let err = engine
+        .tunnel_service
+        .start(profile_id)
+        .await
+        .expect_err("the second start is refused");
+    match &err {
+        AppError::ProfileAlreadyRunning { name, pid } => {
+            assert_eq!(name, "demo", "the error names the profile: {err:?}");
+            assert_eq!(*pid, first_pid, "the error names the process: {err:?}");
+        }
+        other => panic!("expected \"already running\", got {other:?}"),
+    }
+
+    // The tunnel is untouched, and there is no second ssh process.
+    let after = engine.tunnel_service.get(&profile_id).await.unwrap();
+    assert_eq!(after.state, TunnelState::Running);
+    assert_eq!(after.pid, Some(first_pid));
+    assert!(process_is_alive(first_pid), "the ssh process is still running");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(start_count(&log), 1, "no second ssh process was started");
+
+    engine.tunnel_service.stop(profile_id).await.unwrap();
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
 /// The daemon's idle watchdog must not cut the auto-reconnect short.
 ///
-/// The daemon exits when nothing is running for `idle_timeout` seconds
-/// (60 by default). A tunnel that is **reconnecting** is not idle — its
-/// retry is on its way. Without that, the daemon quits at t≈60s and
+/// The daemon exits when nothing is running for `idle_timeout` seconds.
+/// A tunnel that is **reconnecting** is not idle — its retry is on its
+/// way. Without that, the daemon quits while the tunnel is waiting and
 /// takes the pending retry with it: "auto-reconnect" would mean "five
 /// retries and then silence", and `tunnel status` would answer "no
 /// tunnels running".
 ///
-/// **The observation window is 90 seconds** — long enough for the
-/// watchdog to have fired (at 60s) and for the tunnel to have been
-/// retried past that point. The test is slow on purpose.
+/// **The idle timeout is 15 seconds, not the default 60.** What is
+/// tested here is the invariant — *the watchdog must not fire while a
+/// tunnel has a pending retry* — and not the value of the default. The
+/// same code path is walked with a shorter timeout: without the fix the
+/// daemon dies at 15 seconds and the assertion fails in exactly the same
+/// readable way, and the test is four times cheaper.
+///
+/// The observation window is 40 seconds — well past the timeout, and long
+/// enough for the backoff ladder to be climbed a few times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_daemon_outlives_the_backoff_of_a_tunnel_that_keeps_dying() {
     let _guard = env_guard();
@@ -930,9 +1193,8 @@ async fn the_daemon_outlives_the_backoff_of_a_tunnel_that_keeps_dying() {
 
     let profile_id = write_profile(dir.path(), "doomed", true);
 
-    // The **real daemon**, with the default idle timeout — the very
-    // code the `serve` subcommand runs.
-    let daemon = std::thread::spawn(|| janus_ssh_lib::cli::daemon::serve(60));
+    // The **real daemon** — the very code the `serve` subcommand runs.
+    let daemon = std::thread::spawn(|| janus_ssh_lib::cli::daemon::serve(15));
 
     // Wait for it to register itself.
     let mut link = wait_for_engine(Duration::from_secs(10)).await;
@@ -952,23 +1214,17 @@ async fn the_daemon_outlives_the_backoff_of_a_tunnel_that_keeps_dying() {
         "the tunnel was retried"
     );
 
-    // ... and 90 seconds later — long past the 60-second idle timeout —
-    // the daemon is still there.
-    tokio::time::sleep(Duration::from_secs(90)).await;
+    // ... and 40 seconds later — well past the idle timeout — the daemon
+    // is still there.
+    tokio::time::sleep(Duration::from_secs(40)).await;
 
+    // **Everything the assertions need is collected before the shutdown.**
+    // A failing assertion must not leave a live daemon behind: it would
+    // hold on to the endpoint file in the temporary directory, and the
+    // next test in this binary could pick that stale engine up — and
+    // fail for a reason that has nothing to do with itself.
     let alive = janus_ssh_lib::cli::engine_link::EngineLink::open_existing().await;
-    assert!(
-        matches!(alive, Ok(Some(_))),
-        "the daemon is still running after 90 seconds"
-    );
-
-    // And the retries are still going: the attempts land at 0s, 1s, 3s,
-    // 7s, 15s, 31s and 61s — seven of them.
     let attempts = start_count(&log);
-    assert!(
-        attempts >= 7,
-        "the retries are still going after 90 seconds: {attempts}"
-    );
 
     // Clean up: the daemon stops its tunnels and goes away.
     let _ = link
@@ -978,6 +1234,18 @@ async fn the_daemon_outlives_the_backoff_of_a_tunnel_that_keeps_dying() {
         )
         .await;
     let outcome = daemon.join().expect("the daemon thread ends");
+
+    // ... and now the assertions.
+    assert!(
+        matches!(alive, Ok(Some(_))),
+        "the daemon is still running after 40 seconds"
+    );
+    // And the retries are still going: the attempts land at 0s, 1s, 3s,
+    // 7s, 15s and 31s — six of them.
+    assert!(
+        attempts >= 6,
+        "the retries are still going after 40 seconds: {attempts}"
+    );
     assert_eq!(
         outcome.exit_code, 0,
         "the daemon shut down cleanly: {}",
