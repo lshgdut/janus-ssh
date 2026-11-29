@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use janus_ssh_lib::error::AppError;
 use janus_ssh_lib::ipc::endpoint::Endpoint;
 use janus_ssh_lib::ipc::lock::EngineLock;
+use janus_ssh_lib::ipc::method;
 use janus_ssh_lib::ipc::{ClientFrame, EngineInfo, ServerFrame, WireError};
 
 fn sample_endpoint() -> Endpoint {
@@ -165,11 +166,56 @@ fn client_call_frame_has_the_exact_wire_shape() {
 fn client_hello_frame_has_the_exact_wire_shape() {
     let frame = ClientFrame::Hello {
         token: "6f1c9d".into(),
+        protocol: 1,
     };
     assert_eq!(
         serde_json::to_string(&frame).unwrap(),
-        r#"{"type":"hello","token":"6f1c9d"}"#
+        r#"{"type":"hello","token":"6f1c9d","protocol":1}"#
     );
+}
+
+#[test]
+fn the_method_constants_match_the_wire_vocabulary() {
+    // 16 个方法名（spec §5.3）。常量**名**打错字是编译错误，但常量**值**里
+    // 打错字照常编译通过 —— 只在运行时变成"未知方法"。所以这里把常量数组
+    // 和一份字面量数组钉在一起。
+    let expected = [
+        "list_profiles",
+        "create_profile",
+        "update_profile",
+        "delete_profile",
+        "duplicate_profile",
+        "list_tunnels",
+        "start_tunnel",
+        "stop_tunnel",
+        "stop_all_tunnels",
+        "list_ssh_hosts",
+        "resolve_ssh_host",
+        "test_ssh_connection",
+        "get_settings",
+        "update_settings",
+        "engine_info",
+        "engine_shutdown",
+    ];
+    let actual = [
+        method::LIST_PROFILES,
+        method::CREATE_PROFILE,
+        method::UPDATE_PROFILE,
+        method::DELETE_PROFILE,
+        method::DUPLICATE_PROFILE,
+        method::LIST_TUNNELS,
+        method::START_TUNNEL,
+        method::STOP_TUNNEL,
+        method::STOP_ALL_TUNNELS,
+        method::LIST_SSH_HOSTS,
+        method::RESOLVE_SSH_HOST,
+        method::TEST_SSH_CONNECTION,
+        method::GET_SETTINGS,
+        method::UPDATE_SETTINGS,
+        method::ENGINE_INFO,
+        method::ENGINE_SHUTDOWN,
+    ];
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -317,10 +363,16 @@ fn reading_an_endpoint_with_a_future_version_is_an_error() {
     )
     .unwrap();
     let err = Endpoint::read(dir.path()).unwrap_err();
-    assert!(matches!(err, AppError::Io { .. }), "got {err:?}");
+    // 版本太新要和 IO 错误分开 —— CLI 得靠它区分"引擎版本太新"和"没有引擎"。
     assert!(
-        err.to_string().contains("unsupported endpoint version"),
-        "got {err}"
+        matches!(
+            err,
+            AppError::SchemaVersionTooNew {
+                found: 99,
+                supported: 1
+            }
+        ),
+        "got {err:?}"
     );
 }
 
