@@ -427,11 +427,18 @@ async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
 /// an entry for a process that is gone would refuse every start, for
 /// good, with no way out.
 ///
-/// The registry is only written when **no engine is running**: the
-/// engine lock is taken for the sweep, so this can never write behind
-/// an engine that owns the file (spec §4.2). When the lock cannot be
-/// taken, somebody else owns the file — and the engine sweeps the
+/// The registry is only written when **no daemon is running**: the
+/// engine lock is taken for the sweep, and the daemon holds that lock
+/// for its whole lifetime (`cli/daemon.rs`), so this can never write
+/// behind a daemon that owns the file (spec §4.2). When the lock cannot
+/// be taken, somebody else owns the file — and the engine sweeps the
 /// registry itself when it starts.
+///
+/// **The GUI role is the gap.** The GUI does **not** take the engine
+/// lock (see `cli/owner.rs`), so an offline `tunnel start` that meets a
+/// GUI on its way up can write the registry behind a live GUI engine.
+/// Task 11 closes that; until then the GUI is the one role the lock
+/// does not cover.
 async fn sweep_registry() -> Result<(), AppError> {
     let _lock = match acquire_write_lock(SWEEP_LOCK_TIMEOUT).await {
         Ok(lock) => lock,
