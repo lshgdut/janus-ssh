@@ -9,6 +9,7 @@ use crate::app_paths;
 use crate::error::AppError;
 use crate::ipc::lock::EngineLock;
 use serde_json::Value;
+use std::path::Path;
 use std::time::Duration;
 
 /// Acquire the engine lock, blocking up to `timeout`.
@@ -39,6 +40,7 @@ pub async fn acquire_write_lock(timeout: Duration) -> Result<EngineLock, AppErro
 
 /// A handle to a running engine.
 #[cfg(unix)]
+#[derive(Debug)]
 pub struct EngineLink {
     /// The connected client.
     pub client: crate::ipc::client::IpcClient,
@@ -58,12 +60,39 @@ impl EngineLink {
     /// permission error means an engine *is* there; deleting its registration
     /// would make a live engine undiscoverable.
     pub async fn open_existing() -> Result<Option<EngineLink>, AppError> {
+        Self::open_existing_with_protocol(crate::ipc::PROTOCOL_VERSION).await
+    }
+
+    /// Try to connect to a running engine, speaking a given protocol
+    /// version.
+    ///
+    /// The version is a parameter so the "the engine speaks another
+    /// version" case is reachable from a test — the CLI itself always
+    /// speaks the current one, so a mismatch is the *engine's* rejection.
+    ///
+    /// The error classification is the heart of this function:
+    ///
+    /// | what happened | endpoint file | the caller may write the files |
+    /// |---|---|---|
+    /// | no endpoint file | — | yes (there is no engine) |
+    /// | the endpoint file cannot be read (version too new/too old, IO) | **kept** | no |
+    /// | the transport is not one this build speaks | **kept** | no |
+    /// | the engine is gone (the socket refused us) | **removed** (stale) | yes |
+    /// | the engine is there but refused us (wrong token, protocol mismatch) | **kept** | no |
+    ///
+    /// The two "engine is there" rows are the ones that used to be
+    /// swallowed: treating a *rejection* as "the engine is gone" deleted a
+    /// live engine's registration and then wrote the profile files behind
+    /// its back — two writers, a silent fork (spec §4.2).
+    pub async fn open_existing_with_protocol(
+        protocol: u32,
+    ) -> Result<Option<EngineLink>, AppError> {
         let run_dir = app_paths::run_dir();
 
         // "No engine has ever run" is decided by the file's *presence*, not by
         // matching an error string — `Endpoint::read`'s IO error carries the OS
         // message, whose wording differs per platform.
-        if !crate::ipc::endpoint::Endpoint::path(&run_dir).exists() {
+        if registration(&run_dir) == Registration::Absent {
             return Ok(None);
         }
 
@@ -72,15 +101,50 @@ impl EngineLink {
         // not "no engine".
         let endpoint = crate::ipc::endpoint::Endpoint::read(&run_dir)?;
 
-        match connect(&endpoint).await {
+        // An endpoint this build cannot speak to is not a *dead* engine: the
+        // engine wrote the file, it just is not reachable over this
+        // transport. The registration stays — removing it would make a live
+        // engine undiscoverable — and the caller must not write.
+        if endpoint.transport != "unix" {
+            return Err(unreachable_engine(&format!(
+                "unsupported transport: {}",
+                endpoint.transport
+            )));
+        }
+
+        match connect(&endpoint, protocol).await {
             Ok(client) => Ok(Some(EngineLink { client, endpoint })),
-            // The endpoint file is stale — the engine is gone.
-            Err(_) => {
+            // The engine is gone: the socket could not be reached (or the
+            // peer died during the handshake — for our purposes the same
+            // thing, it cannot answer us any more). The endpoint file is
+            // stale — remove it so the next probe does not keep retrying a
+            // dead address (spec §4.2).
+            Err(AppError::Io { .. }) => {
                 // Best-effort: if we cannot remove it, the next run will try
                 // again and fail to connect — same outcome.
                 let _ = crate::ipc::endpoint::Endpoint::remove(&run_dir);
                 Ok(None)
             }
+            // The engine is *there* and turned us away — a wrong token or a
+            // protocol version it does not speak (`kind` is "InvalidToken" or
+            // "ProtocolMismatch"). Its registration is **not** stale:
+            // deleting it would make a live engine undiscoverable for every
+            // other client. The error propagates — the caller must not fall
+            // back to writing the files directly, that would leave the
+            // engine's memory and the CLI's disk as two writers.
+            Err(AppError::Remote {
+                kind,
+                message,
+                detail,
+            }) => Err(AppError::Remote {
+                kind,
+                message: format!("the engine is running but refused the connection: {message}"),
+                detail,
+            }),
+            // Anything else (a frame we cannot decode, for instance) means
+            // the peer is there but not talking our language. Same rule:
+            // keep the registration, refuse to write.
+            Err(e) => Err(e),
         }
     }
 
@@ -94,24 +158,24 @@ impl EngineLink {
 #[cfg(unix)]
 async fn connect(
     endpoint: &crate::ipc::endpoint::Endpoint,
+    protocol: u32,
 ) -> Result<crate::ipc::client::IpcClient, AppError> {
     use crate::ipc::client::IpcClient;
     use std::path::PathBuf;
 
-    match endpoint.transport.as_str() {
-        "unix" => IpcClient::connect_unix(&PathBuf::from(&endpoint.addr), &endpoint.token).await,
-        other => Err(AppError::Io {
-            path: "<ipc>".into(),
-            reason: format!("unsupported transport: {other}"),
-        }),
-    }
+    IpcClient::connect_unix_with_protocol(
+        &PathBuf::from(&endpoint.addr),
+        &endpoint.token,
+        protocol,
+    )
+    .await
 }
 
 /// A handle to a running engine — the non-Unix stub.
 ///
 /// The socket transport does not exist on this platform yet (spec §5.1
-/// describes a TCP fallback that is not implemented), so there is never an
-/// engine to connect to and the CLI always works on the files directly.
+/// describes a TCP fallback that is not implemented), so the CLI cannot
+/// reach an engine at all.
 #[cfg(not(unix))]
 pub struct EngineLink {
     _private: (),
@@ -119,9 +183,20 @@ pub struct EngineLink {
 
 #[cfg(not(unix))]
 impl EngineLink {
-    /// Always `Ok(None)` — there is no engine to reach.
+    /// `Ok(None)` when no engine has registered itself — the caller may work
+    /// on the files directly.
+    ///
+    /// An **error** when an engine *has* registered itself: this build
+    /// cannot talk to it, so writing the files would leave the engine's
+    /// memory and the CLI's disk as two writers (spec §4.2). "Cannot reach
+    /// the engine" is not "there is no engine".
     pub async fn open_existing() -> Result<Option<EngineLink>, AppError> {
-        Ok(None)
+        match registration(&app_paths::run_dir()) {
+            Registration::Absent => Ok(None),
+            Registration::Present => {
+                Err(unreachable_engine("this platform has no IPC transport"))
+            }
+        }
     }
 
     /// Never reached — [`EngineLink::open_existing`] never returns a link.
@@ -130,5 +205,86 @@ impl EngineLink {
             path: "<ipc>".into(),
             reason: format!("no IPC transport on this platform: {method}"),
         })
+    }
+}
+
+/// Whether an engine has registered itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    /// No engine has ever run — there is no endpoint file.
+    Absent,
+    /// An engine wrote its endpoint file. It may be running, or it may have
+    /// died and left the file behind — only a connection can tell.
+    Present,
+}
+
+/// Look for an engine's registration in `run_dir`.
+///
+/// The endpoint file *is* the registration: the engine writes it when it
+/// starts. Split out from the platform paths so both share one decision —
+/// and so it can be tested on every platform.
+fn registration(run_dir: &Path) -> Registration {
+    if crate::ipc::endpoint::Endpoint::path(run_dir).exists() {
+        Registration::Present
+    } else {
+        Registration::Absent
+    }
+}
+
+/// The error for "an engine is running, but this build cannot reach it".
+///
+/// One wording for one situation: the CLI must refuse to write the profiles
+/// when it cannot talk to the engine that owns them (spec §4.2).
+fn unreachable_engine(reason: &str) -> AppError {
+    AppError::EngineUnreachable {
+        reason: reason.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Write an endpoint file — the way an engine registers itself.
+    fn write_registration(run_dir: &Path) {
+        std::fs::create_dir_all(run_dir).unwrap();
+        std::fs::write(
+            crate::ipc::endpoint::Endpoint::path(run_dir),
+            br#"{"version":1}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn no_endpoint_file_means_no_engine_has_run() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(registration(dir.path()), Registration::Absent);
+    }
+
+    #[test]
+    fn an_endpoint_file_means_an_engine_registered_itself() {
+        // The file's *presence* is the registration. Whether the engine is
+        // still alive is a different question — only a connection answers
+        // that one.
+        let dir = tempfile::tempdir().unwrap();
+        write_registration(dir.path());
+        assert_eq!(registration(dir.path()), Registration::Present);
+    }
+
+    #[test]
+    fn an_unreachable_engine_is_its_own_error() {
+        // The CLI has to be able to say "the engine is there, I just cannot
+        // reach it" — and refuse to write the profiles. One wording, one
+        // kind, whatever the platform.
+        let err = unreachable_engine("this platform has no IPC transport");
+        assert_eq!(err.kind(), "EngineUnreachable");
+        assert!(
+            err.to_string().contains("cannot be reached"),
+            "got: {err}"
+        );
+        assert!(
+            err.to_string().contains("no IPC transport"),
+            "got: {err}"
+        );
     }
 }

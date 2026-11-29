@@ -187,5 +187,31 @@ fn the_profile_commands_without_an_engine() {
         bad.stderr
     );
 
+    // --- 用法错误的 kind 必须一致 ---
+    // "转发规格写错了"和"忘了 --yes"是同一类错误：脚本只看 kind 就够，
+    // 不该去解析散文（spec §6.6）。
+    let bad_forward = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "broken",
+        "--host",
+        "localhost",
+        "--forward",
+        "bad",
+    ]);
+    assert_eq!(bad_forward.exit_code, 2, "stderr: {}", bad_forward.stderr);
+    assert_eq!(bad_forward.kind.as_deref(), Some("Validation"));
+
+    if !std::io::stdin().is_terminal() {
+        let bad_rm = run_argv(&["profile", "rm", "demo"]);
+        assert_eq!(bad_rm.exit_code, 2, "stderr: {}", bad_rm.stderr);
+        assert_eq!(bad_rm.kind.as_deref(), Some("Validation"));
+        assert_eq!(
+            bad_rm.kind, bad_forward.kind,
+            "one class of error, one spelling of its kind"
+        );
+    }
+
     std::env::remove_var("JANUS_DATA_DIR");
 }

@@ -102,6 +102,19 @@ pub enum AppError {
         detail: Option<Box<AppError>>,
     },
 
+    /// The engine is running, but this build cannot reach it.
+    ///
+    /// "Cannot reach the engine" is **not** "there is no engine": the
+    /// engine wrote its endpoint file, so it is there — this build simply
+    /// cannot talk to it (no transport on this platform, or a transport it
+    /// does not speak).
+    ///
+    /// The CLI must not write the profile files in that case: the engine
+    /// holds its own copy in memory, and two writers mean a silent fork
+    /// (spec §4.2).
+    #[error("the engine is running but cannot be reached: {reason}")]
+    EngineUnreachable { reason: String },
+
     // Validation
     #[error("Validation failed: {issues:?}")]
     Validation { issues: Vec<String> },

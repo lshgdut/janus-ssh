@@ -20,13 +20,6 @@ use crate::error::AppError;
 use clap::Parser;
 use serde_json::Value;
 
-/// The kind a usage error carries when it never reached the `AppError` layer.
-///
-/// The `--json` error object always has a `kind` (spec §6.6). A usage error
-/// the CLI raises itself — "nothing to change", "refusing to delete without
-/// --yes" — has no `AppError` variant behind it, so it gets this one.
-pub const USAGE_ERROR_KIND: &str = "UsageError";
-
 /// The result of a CLI invocation.
 ///
 /// Pure data — `run()` neither prints nor exits, so it stays testable.
@@ -36,10 +29,12 @@ pub struct CliOutcome {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
-    /// The error's discriminator — the `AppError` variant name for a runtime
-    /// error, [`USAGE_ERROR_KIND`] for a usage error the CLI raised itself.
+    /// The error's discriminator — the `AppError` variant name.
     ///
-    /// `None` for successes.
+    /// `None` for successes. A usage error carries `"Validation"`: the CLI
+    /// raises usage errors as [`AppError::Validation`], so every "the user
+    /// has to change the invocation" error has the **same** kind — a script
+    /// branches on the kind, never on the message text.
     pub kind: Option<String>,
     /// The raw error message — without the `error: ` prefix.
     ///
@@ -79,8 +74,12 @@ impl CliOutcome {
     }
 
     /// A usage error with a plain message — exit code 2.
+    ///
+    /// The message is wrapped in [`AppError::Validation`] — exactly like the
+    /// errors the parsers raise — so every usage error carries the *same*
+    /// kind. One class of error, one spelling of its kind.
     pub fn usage(message: impl Into<String>) -> Self {
-        Self::failed(2, Some(USAGE_ERROR_KIND.to_string()), message.into())
+        Self::usage_error(&usage(message))
     }
 
     fn failed(exit_code: i32, kind: Option<String>, message: String) -> Self {
@@ -135,6 +134,10 @@ fn message_of(err: &AppError) -> String {
         // "remote error: " is noise — the peer's message is the interesting
         // part.
         AppError::Remote { message, .. } => message.clone(),
+        // "Resource locked: " would repeat what the message already says
+        // ("engine busy — another janus-ssh engine is running"), so the CLI
+        // prints its own wording as it is (spec §8 wants "engine busy").
+        AppError::LockUnavailable { resource } => resource.clone(),
         other => other.to_string(),
     }
 }
@@ -154,6 +157,13 @@ pub fn is_cli_invocation(argv: &[String]) -> bool {
 }
 
 /// Run the CLI. Returns the outcome instead of exiting, so it is testable.
+///
+/// **Must not be called from inside a tokio runtime.** The commands that
+/// need an async runtime build one of their own, and `Runtime::block_on`
+/// panics when it is called from within another runtime's context — a
+/// `#[tokio::test]` around `run` panics instead of failing. Put whatever
+/// the command talks to (the engine) on its own thread; see
+/// `tests/cli_profile_ipc.rs`.
 pub fn run(argv: Vec<String>) -> CliOutcome {
     let cli = match command::Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
@@ -413,9 +423,21 @@ mod tests {
         assert_eq!(CliOutcome::ok("hi".into()).kind, None);
         assert_eq!(
             CliOutcome::usage("nope").kind.as_deref(),
-            Some(USAGE_ERROR_KIND)
+            Some("Validation")
         );
         assert_eq!(CliOutcome::usage("nope").exit_code, 2);
+    }
+
+    #[test]
+    fn every_usage_error_carries_the_same_kind() {
+        // A usage error raised by the CLI itself and one raised by a parser
+        // are the same class of error — a script must be able to branch on
+        // the kind alone, without reading the prose (spec §6.6).
+        let raised = CliOutcome::usage("nothing to change");
+        let parsed = CliOutcome::usage_error(&crate::cli::usage("invalid port: 0"));
+        assert_eq!(raised.kind, parsed.kind);
+        assert_eq!(raised.kind.as_deref(), Some("Validation"));
+        assert_eq!(raised.exit_code, parsed.exit_code);
     }
 
     #[test]
@@ -440,6 +462,22 @@ mod tests {
         // The issues are joined — the derived `Display` would print them in
         // `Debug` form.
         assert_eq!(outcome.stderr, "error: invalid port: 0\n");
+    }
+
+    #[test]
+    fn the_engine_busy_message_is_not_said_twice() {
+        // `AppError::LockUnavailable`'s Display is "Resource locked: {resource}"
+        // — the CLI's own message already says what is wrong, so it is
+        // printed as it is (spec §8 wants "engine busy").
+        let err = AppError::LockUnavailable {
+            resource: "engine busy — another janus-ssh engine is running".into(),
+        };
+        let outcome = CliOutcome::error(&err);
+        assert_eq!(
+            outcome.stderr,
+            "error: engine busy — another janus-ssh engine is running\n"
+        );
+        assert_eq!(outcome.exit_code, 1);
     }
 
     #[test]

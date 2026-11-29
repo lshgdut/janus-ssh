@@ -42,6 +42,16 @@ fn invalid_specs_are_rejected() {
 }
 
 #[test]
+fn an_empty_host_is_rejected() {
+    // `8080::80` — the remote host is empty. A forward to nowhere is not a
+    // forward: reject it instead of connecting to "".
+    assert!(parse_forward_spec("8080::80").is_err());
+    assert!(parse_forward_spec(":8080:80").is_err());
+    assert!(parse_forward_spec("::80").is_err());
+    assert!(parse_forward_spec("127.0.0.1:8080::80").is_err());
+}
+
+#[test]
 fn set_assignment_splits_key_and_value() {
     let (key, value) = parse_set_assignment("behavior.auto_reconnect=false").unwrap();
     assert_eq!(key, "behavior.auto_reconnect");
@@ -88,10 +98,33 @@ fn an_assignment_is_checked_against_the_field_it_names() {
     // An unknown key is a usage error — never a silently ignored assignment.
     let err = parse_assignment("nope=1").unwrap_err();
     assert!(err.to_string().contains("unknown key"), "got: {err}");
+}
 
-    // A string field does not take a boolean.
-    let err = parse_assignment("name=true").unwrap_err();
-    assert!(err.to_string().contains("string value"), "got: {err}");
+#[test]
+fn a_string_field_takes_the_raw_string_even_when_it_looks_like_a_boolean() {
+    // The *field* decides the type, not the spelling of the value: a name
+    // may legitimately be "yes" or "1". The boolean spellings belong to the
+    // `behavior.*` fields (spec §6.3).
+    assert_eq!(
+        parse_assignment("name=yes").unwrap(),
+        Assignment::Name("yes".into())
+    );
+    assert_eq!(
+        parse_assignment("name=true").unwrap(),
+        Assignment::Name("true".into())
+    );
+    assert_eq!(
+        parse_assignment("name=1").unwrap(),
+        Assignment::Name("1".into())
+    );
+    assert_eq!(
+        parse_assignment("ssh_host_alias=no").unwrap(),
+        Assignment::SshHostAlias("no".into())
+    );
+
+    // The same holds for the lower-level parser.
+    let (_, value) = parse_set_assignment("name=yes").unwrap();
+    assert!(matches!(value, SetValue::Str(s) if s == "yes"));
 }
 
 #[test]

@@ -143,10 +143,49 @@ fn parse_port(raw: &str) -> Result<u16, AppError> {
 
 /// Parse a `key=value` assignment into a key and a value.
 ///
-/// Booleans accept `true/false/1/0/yes/no`; everything else is a string.
-/// A boolean field with a non-boolean value is rejected — see
-/// [`Field::is_boolean`].
+/// The **field** decides how the value is read — never the spelling of the
+/// value itself. A string field may legitimately hold "yes" or "1", so
+/// `name=yes` is the name `yes`, not a boolean. A boolean field takes
+/// `true/false/1/0/yes/no` and rejects anything else (see
+/// [`read_boolean`]).
 pub fn parse_set_assignment(raw: &str) -> Result<(String, SetValue), AppError> {
+    let (key, value) = split_assignment(raw)?;
+    let parsed = match Field::from_key(&key) {
+        Some(field) if field.is_boolean() => SetValue::Bool(read_boolean(field, &value)?),
+        _ => SetValue::Str(value),
+    };
+    Ok((key, parsed))
+}
+
+/// Parse and validate one `--set` assignment.
+///
+/// An unknown key or a value of the wrong type is a usage error — never
+/// silently ignored (spec §6.3).
+pub fn parse_assignment(raw: &str) -> Result<Assignment, AppError> {
+    let (key, value) = split_assignment(raw)?;
+    let field = Field::from_key(&key).ok_or_else(|| {
+        crate::cli::usage(format!(
+            "unknown key: {key} (known keys: {})",
+            Field::known_keys()
+        ))
+    })?;
+    match field {
+        Field::Name => Ok(Assignment::Name(value)),
+        Field::SshHostAlias => Ok(Assignment::SshHostAlias(value)),
+        Field::BehaviorEnabled => Ok(Assignment::BehaviorEnabled(read_boolean(field, &value)?)),
+        Field::BehaviorAutoReconnect => {
+            Ok(Assignment::BehaviorAutoReconnect(read_boolean(field, &value)?))
+        }
+        Field::BehaviorAutoStart => Ok(Assignment::BehaviorAutoStart(read_boolean(field, &value)?)),
+    }
+}
+
+/// Split a raw assignment into its key and its value.
+///
+/// The value comes back as it was written (only the surrounding whitespace
+/// is trimmed): whether it is a boolean or a string is the *field's*
+/// business, not the spelling's.
+fn split_assignment(raw: &str) -> Result<(String, String), AppError> {
     let (key, value) = raw
         .split_once('=')
         .ok_or_else(|| crate::cli::usage(format!("invalid assignment: {raw} (expected KEY=VALUE)")))?;
@@ -156,52 +195,22 @@ pub fn parse_set_assignment(raw: &str) -> Result<(String, SetValue), AppError> {
             "invalid assignment: {raw} (empty key)"
         )));
     }
-    let value = value.trim();
-
-    let parsed = match value.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" => SetValue::Bool(true),
-        "false" | "0" | "no" => SetValue::Bool(false),
-        _ => {
-            // A boolean field with a non-boolean value is a typo — reject it
-            // instead of storing "maybe" as a flag.
-            if Field::from_key(key).is_some_and(|f| f.is_boolean()) {
-                return Err(crate::cli::usage(format!(
-                    "{key} expects a boolean value (true/false/1/0/yes/no), got {value:?}"
-                )));
-            }
-            SetValue::Str(value.to_string())
-        }
-    };
-    Ok((key.to_string(), parsed))
+    Ok((key.to_string(), value.trim().to_string()))
 }
 
-/// Parse and validate one `--set` assignment.
+/// Read a boolean field's value.
 ///
-/// An unknown key or a value of the wrong type is a usage error — never
-/// silently ignored (spec §6.3).
-pub fn parse_assignment(raw: &str) -> Result<Assignment, AppError> {
-    let (key, value) = parse_set_assignment(raw)?;
-    let field = Field::from_key(&key).ok_or_else(|| {
-        crate::cli::usage(format!(
-            "unknown key: {key} (known keys: {})",
-            Field::known_keys()
-        ))
-    })?;
-    match (field, value) {
-        (Field::Name, SetValue::Str(v)) => Ok(Assignment::Name(v)),
-        (Field::SshHostAlias, SetValue::Str(v)) => Ok(Assignment::SshHostAlias(v)),
-        (Field::BehaviorEnabled, SetValue::Bool(v)) => Ok(Assignment::BehaviorEnabled(v)),
-        (Field::BehaviorAutoReconnect, SetValue::Bool(v)) => {
-            Ok(Assignment::BehaviorAutoReconnect(v))
-        }
-        (Field::BehaviorAutoStart, SetValue::Bool(v)) => Ok(Assignment::BehaviorAutoStart(v)),
-        (f, SetValue::Str(_)) => Err(crate::cli::usage(format!(
-            "{} expects a boolean value",
-            f.key()
-        ))),
-        (f, SetValue::Bool(_)) => Err(crate::cli::usage(format!(
-            "{} expects a string value",
-            f.key()
+/// **The one place** that knows how a boolean is spelled and how a value
+/// that does not fit its field is reported. A boolean field with a
+/// non-boolean value is a typo — reject it instead of storing "maybe" as a
+/// flag.
+fn read_boolean(field: Field, value: &str) -> Result<bool, AppError> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(crate::cli::usage(format!(
+            "{} expects a boolean value (true/false/1/0/yes/no), got {value:?}",
+            field.key()
         ))),
     }
 }
