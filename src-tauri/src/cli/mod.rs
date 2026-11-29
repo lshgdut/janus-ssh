@@ -11,9 +11,12 @@
 pub mod command;
 pub mod engine_link;
 pub mod forwards;
+pub mod host;
 pub mod output;
+pub mod owner;
 pub mod profile;
 pub mod resolve;
+pub mod settings;
 
 use crate::domain::Profile;
 use crate::error::AppError;
@@ -211,6 +214,8 @@ pub fn run(argv: Vec<String>) -> CliOutcome {
 
     let mut outcome = match cli.command {
         command::Command::Profile { cmd } => crate::cli::profile::run(cmd),
+        command::Command::Settings { cmd } => crate::cli::settings::run(cmd),
+        command::Command::Host { cmd } => crate::cli::host::run(cmd),
         _ => CliOutcome::usage("not implemented yet"),
     };
 

@@ -5,9 +5,10 @@
 //! through the same `ProfileService` the engine uses (spec §7.1).
 
 use crate::cli::command::ProfileCommand;
-use crate::cli::engine_link::{acquire_write_lock, EngineLink};
+use crate::cli::engine_link::EngineLink;
 use crate::cli::forwards::{parse_assignment, parse_forward_spec, Assignment};
 use crate::cli::output::{json_line, render_table};
+use crate::cli::owner::Owner;
 use crate::cli::resolve::resolve_target;
 use crate::cli::CliOutcome;
 use crate::domain::{Behavior, PortForward, Profile};
@@ -19,12 +20,7 @@ use crate::persistence::profile_dao::{JsonProfileDAO, ProfileDAO};
 use crate::services::profile_service::ProfileService;
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Duration;
 use uuid::Uuid;
-
-/// How long to wait for the engine lock before falling back to IPC
-/// (spec §4.2).
-const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Run the `profile` subcommand.
 ///
@@ -83,31 +79,16 @@ enum Writer {
 impl Writer {
     /// Prepare a writer for a mutating command.
     ///
-    /// The chain of spec §4.2: probe the engine → if there is none, take the
-    /// engine lock → if the lock is held, an engine started in the meantime,
-    /// so probe again and go through IPC → if that fails too, the engine is
-    /// busy.
-    ///
-    /// The probe only reports "no engine" when it *knows* there is none: an
-    /// engine that is running but refuses the connection (wrong token,
-    /// protocol mismatch) or that this build cannot reach at all comes back
-    /// as an **error**, and the error propagates — the CLI refuses to write
-    /// the files rather than becoming a second writer.
+    /// The chain of spec §4.2 — probe the engine, take the engine lock,
+    /// probe again, report "engine busy" — lives in [`Owner::acquire`], so
+    /// every configuration command decides who owns the data the same way.
     async fn acquire() -> Result<Writer, AppError> {
-        if let Some(link) = EngineLink::open_existing().await? {
-            return Ok(Writer::Engine(link));
-        }
-        match acquire_write_lock(WRITE_LOCK_TIMEOUT).await {
-            Ok(lock) => Ok(Writer::Offline {
+        match Owner::acquire().await? {
+            Owner::Engine(link) => Ok(Writer::Engine(link)),
+            Owner::Offline(lock) => Ok(Writer::Offline {
                 _lock: lock,
                 service: offline_service().await?,
             }),
-            Err(e) => match EngineLink::open_existing().await? {
-                // The engine came up while we waited for the lock — it is the
-                // only writer, so let it do the writing.
-                Some(link) => Ok(Writer::Engine(link)),
-                None => Err(e),
-            },
         }
     }
 
