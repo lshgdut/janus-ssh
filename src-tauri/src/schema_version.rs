@@ -2,14 +2,11 @@ use crate::domain::Profile;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Current on-disk schema version for `profiles.json`.
-///
-/// Bump when the envelope shape changes. `SchemaVersion` below is the
-/// migration chain; the wire format stays a plain integer so the file stays
-/// diff-friendly and hand-editable.
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
-
 /// Schema version enum — the migration chain lives here.
+///
+/// `CURRENT` is the single source of truth for the version this build
+/// writes. **Bump it here** (and add a `from_i32` arm) when the envelope
+/// shape changes.
 ///
 /// Not serialized directly: `ProfileEnvelope::version` is a plain `i32`
 /// on the wire, so that `version` reads as `1` and not `"V1"`.
@@ -21,15 +18,16 @@ pub enum SchemaVersion {
 impl SchemaVersion {
     pub const CURRENT: SchemaVersion = SchemaVersion::V1;
 
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Known versions — the migration chain walks these.
     pub fn from_i32(v: i32) -> Option<Self> {
         match v {
             1 => Some(SchemaVersion::V1),
             _ => None,
         }
-    }
-
-    pub fn as_i32(self) -> i32 {
-        self as i32
     }
 }
 
@@ -45,7 +43,7 @@ impl SchemaVersion {
 /// so flattening a `Vec<Profile>` fails at runtime with
 /// "can only flatten structs and maps".
 ///
-/// `version` defaults to `CURRENT_SCHEMA_VERSION` so a hand-written file
+/// `version` defaults to `SchemaVersion::CURRENT` so a hand-written file
 /// without it still loads. `updated_at` is optional for the same reason.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileEnvelope {
@@ -59,7 +57,7 @@ pub struct ProfileEnvelope {
 impl ProfileEnvelope {
     pub fn new(profiles: Vec<Profile>) -> Self {
         Self {
-            version: CURRENT_SCHEMA_VERSION,
+            version: SchemaVersion::CURRENT.as_i32(),
             updated_at: Some(Utc::now()),
             profiles,
         }
@@ -67,5 +65,5 @@ impl ProfileEnvelope {
 }
 
 fn default_version() -> i32 {
-    CURRENT_SCHEMA_VERSION
+    SchemaVersion::CURRENT.as_i32()
 }
