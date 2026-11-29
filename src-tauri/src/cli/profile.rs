@@ -27,6 +27,9 @@ use uuid::Uuid;
 const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Run the `profile` subcommand.
+///
+/// Builds a tokio runtime of its own — see [`crate::cli::run`]: this must
+/// not be called from inside another runtime.
 pub fn run(cmd: ProfileCommand) -> CliOutcome {
     block_on(async move {
         match cmd {
@@ -84,6 +87,12 @@ impl Writer {
     /// engine lock → if the lock is held, an engine started in the meantime,
     /// so probe again and go through IPC → if that fails too, the engine is
     /// busy.
+    ///
+    /// The probe only reports "no engine" when it *knows* there is none: an
+    /// engine that is running but refuses the connection (wrong token,
+    /// protocol mismatch) or that this build cannot reach at all comes back
+    /// as an **error**, and the error propagates — the CLI refuses to write
+    /// the files rather than becoming a second writer.
     async fn acquire() -> Result<Writer, AppError> {
         if let Some(link) = EngineLink::open_existing().await? {
             return Ok(Writer::Engine(link));
