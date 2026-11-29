@@ -115,7 +115,12 @@ fn server_result_frames_round_trip() {
     let text = serde_json::to_string(&frame).unwrap();
     let back: ServerFrame = serde_json::from_str(&text).unwrap();
     match back {
-        ServerFrame::Result { id, ok, value, error } => {
+        ServerFrame::Result {
+            id,
+            ok,
+            value,
+            error,
+        } => {
             assert_eq!(id, 3);
             assert!(ok);
             assert_eq!(value.unwrap()["pid"], 1);
@@ -212,7 +217,10 @@ fn engine_lock_is_exclusive_until_it_is_dropped() {
 
     // 第二个进程（这里用同一个进程里的另一个 fd 模拟）拿不到锁。
     let err = EngineLock::try_acquire(dir.path()).unwrap_err();
-    assert!(matches!(err, AppError::LockUnavailable { .. }), "got {err:?}");
+    assert!(
+        matches!(err, AppError::LockUnavailable { .. }),
+        "got {err:?}"
+    );
 
     // 锁随持有者一起释放。
     drop(owner);
