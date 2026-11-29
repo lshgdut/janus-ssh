@@ -11,12 +11,13 @@
 use crate::commands::api;
 use crate::domain::{Behavior, PortForward, Profile, TunnelState};
 use crate::error::AppError;
+use crate::ipc::endpoint::{Endpoint, ENDPOINT_VERSION};
 use crate::ipc::method as methods;
 use crate::ipc::rejection;
 use crate::ipc::role;
 use crate::ipc::{
     io_err, write_frame, ClientFrame, EngineInfo, EngineInfoResponse, ServerFrame, WireError,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, SOCKET_FILE,
 };
 use crate::services::services_container::ServicesContainer;
 use crate::settings::AppSettings;
@@ -91,6 +92,53 @@ pub fn bind_unix(path: &Path) -> Result<UnixListener, AppError> {
     // 0600 so no other user on the machine can talk to the engine.
     set_file_permissions(path, 0o600)?;
     Ok(listener)
+}
+
+/// Bind the engine socket and register the engine.
+///
+/// This is the shared half of "become the engine owner": the socket is
+/// bound, the endpoint file that tells the CLI where to connect is
+/// written, and the server context is built. Only the role and the
+/// `on_mutated` callback differ between the engine roles — the GUI role
+/// reports every mutating call so it can refresh the frontend, the daemon
+/// has no frontend to refresh.
+///
+/// The endpoint file is written *after* the socket is bound: a client that
+/// sees the file can connect right away, and the file is written
+/// atomically — a reader never sees half of it (spec §4.3).
+///
+/// The caller must already hold the engine lock: the socket is only ours
+/// to take because nobody else can own the engine.
+pub fn register(
+    engine: Arc<ServicesContainer>,
+    role: &str,
+    run_dir: &Path,
+    on_mutated: Option<Box<dyn Fn(&str) + Send + Sync>>,
+) -> Result<(UnixListener, Arc<ServerContext>), AppError> {
+    let sock_path = run_dir.join(SOCKET_FILE);
+    let listener = bind_unix(&sock_path)?;
+    let token = generate_token();
+
+    Endpoint {
+        version: ENDPOINT_VERSION,
+        pid: std::process::id(),
+        role: role.to_string(),
+        transport: "unix".to_string(),
+        addr: sock_path.display().to_string(),
+        token: token.clone(),
+        started_at: Utc::now(),
+    }
+    .write(run_dir)?;
+
+    let ctx = Arc::new(ServerContext {
+        engine,
+        role: role.to_string(),
+        started_at: Utc::now(),
+        token,
+        on_mutated,
+    });
+
+    Ok((listener, ctx))
 }
 
 /// Accept loop.

@@ -6,7 +6,14 @@ import type { Profile } from "@/lib/schemas";
 import { qk } from "./keys";
 
 export function useTunnels() {
-  return useQuery({ queryKey: qk.tunnels.all, queryFn: listTunnels });
+  return useQuery({
+    queryKey: qk.tunnels.all,
+    queryFn: listTunnels,
+    // Tunnel state changes asynchronously (ssh exits on its own, the
+    // engine reconnects) — the `janus:state-changed` event only covers
+    // the one moment a mutating IPC call comes in, so poll as well.
+    refetchInterval: 2000,
+  });
 }
 
 function findProfileName(qc: ReturnType<typeof useQueryClient>, profileId: string): string {

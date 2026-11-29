@@ -15,8 +15,9 @@
 //!
 //! Step 2 only keeps *another CLI* out for as long as the lock is held.
 //! It keeps the *daemon* out because the daemon holds `engine.lock` for its
-//! whole lifetime. (The GUI role does not take the lock yet — it is the
-//! only engine the CLI can still meet without one.)
+//! whole lifetime — and it keeps the *GUI* out, because the GUI holds the
+//! same lock for the whole lifetime of the window. Every engine role takes
+//! the lock; that is what makes "exactly one writer" true (spec §4.2).
 
 use crate::cli::engine_link::{acquire_write_lock, EngineLink};
 use crate::error::AppError;
@@ -35,8 +36,9 @@ pub enum Owner {
     ///
     /// The lock is held for as long as the owner lives.
     ///
-    /// The engine holds `engine.lock` for its entire lifetime, so a
-    /// running engine cannot be written behind (spec §4.2, risk R4).
+    /// The engine holds `engine.lock` for its entire lifetime — the GUI
+    /// and the daemon alike — so a running engine cannot be written behind
+    /// (spec §4.2, risk R4).
     Offline(EngineLock),
 }
 

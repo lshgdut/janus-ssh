@@ -91,3 +91,104 @@ impl Drop for EngineLock {
         let _ = FileExt::unlock(&self.file);
     }
 }
+
+/// The message to show when the engine lock is already held.
+///
+/// The lock itself is the proof that somebody owns the engine; the
+/// endpoint file is the only record of *who* — it carries the pid and the
+/// role. The two roles need different advice: a daemon can be stopped
+/// from a terminal, another window has to be closed by the user.
+///
+/// A missing or unreadable endpoint file does not make the message vaguer
+/// than it has to be — the lock says an engine is there, so the message
+/// says an engine is there.
+pub fn busy_message(run_dir: &Path) -> String {
+    match crate::ipc::endpoint::Endpoint::read(run_dir) {
+        Ok(endpoint) => match endpoint.role.as_str() {
+            crate::ipc::role::DAEMON => format!(
+                "another janus-ssh engine is already running (daemon pid {}).\n\
+                 Run `janus-ssh daemon stop` first.",
+                endpoint.pid
+            ),
+            crate::ipc::role::GUI => format!(
+                "another janus-ssh window is already running (pid {}).\n\
+                 Quit the other window first.",
+                endpoint.pid
+            ),
+            other => format!(
+                "another janus-ssh engine is already running ({other} pid {}).\n\
+                 Run `janus-ssh daemon stop` first.",
+                endpoint.pid
+            ),
+        },
+        Err(_) => "another janus-ssh engine is already running.\n\
+                   Run `janus-ssh daemon stop` first."
+            .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::endpoint::{Endpoint, ENDPOINT_VERSION};
+
+    /// Register an engine the way an engine registers itself.
+    fn write_registration(run_dir: &Path, role: &str, pid: u32) {
+        Endpoint {
+            version: ENDPOINT_VERSION,
+            pid,
+            role: role.to_string(),
+            transport: "unix".to_string(),
+            addr: run_dir.join("engine.sock").display().to_string(),
+            token: "token".to_string(),
+            started_at: chrono::Utc::now(),
+        }
+        .write(run_dir)
+        .unwrap();
+    }
+
+    #[test]
+    fn the_daemon_that_holds_the_lock_is_named_with_its_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        write_registration(dir.path(), crate::ipc::role::DAEMON, 48213);
+
+        let message = busy_message(dir.path());
+
+        assert!(message.contains("daemon pid 48213"), "got: {message}");
+        assert!(
+            message.contains("`janus-ssh daemon stop`"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn another_window_is_not_stopped_with_a_terminal_command() {
+        let dir = tempfile::tempdir().unwrap();
+        write_registration(dir.path(), crate::ipc::role::GUI, 1234);
+
+        let message = busy_message(dir.path());
+
+        assert!(message.contains("pid 1234"), "got: {message}");
+        // `daemon stop` would not help — the engine is the window itself.
+        assert!(
+            !message.contains("janus-ssh daemon stop"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn a_missing_registration_still_says_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let message = busy_message(dir.path());
+
+        assert!(
+            message.contains("another janus-ssh engine is already running"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("`janus-ssh daemon stop`"),
+            "got: {message}"
+        );
+    }
+}
