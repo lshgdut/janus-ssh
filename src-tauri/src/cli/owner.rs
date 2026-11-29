@@ -17,7 +17,6 @@
 use crate::cli::engine_link::{acquire_write_lock, EngineLink};
 use crate::error::AppError;
 use crate::ipc::lock::EngineLock;
-use serde_json::Value;
 use std::time::Duration;
 
 /// How long to wait for the engine lock before falling back to IPC
@@ -66,23 +65,6 @@ impl Owner {
         match self {
             Owner::Engine(link) => Some(link),
             Owner::Offline(_) => None,
-        }
-    }
-
-    /// Invoke a method on the engine — for the caller that knows the engine
-    /// is the owner.
-    ///
-    /// Split out so the "the engine owns it" and "we own it" branches of a
-    /// command read the same way.
-    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, AppError> {
-        match self.engine() {
-            Some(link) => link.call(method, params).await,
-            // Unreachable in practice: a caller that has an `Owner` uses
-            // `engine()` to find out which branch it is in. Reported as a
-            // runtime error, not a usage error — the invocation was fine.
-            None => Err(AppError::EngineUnreachable {
-                reason: "the engine is not running — the command cannot go through IPC".to_string(),
-            }),
         }
     }
 }
