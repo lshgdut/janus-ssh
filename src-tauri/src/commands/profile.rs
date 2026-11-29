@@ -7,7 +7,7 @@ use uuid::Uuid;
 /// Tauri command: list all profiles.
 #[tauri::command]
 pub async fn list_profiles(state: State<'_, ServicesContainer>) -> Result<Vec<Profile>, String> {
-    state.profile_service.read().await.list().await.map_err(|e| e.to_string())
+    Ok(state.profile_service.read().await.list().await)
 }
 
 /// Tauri command: create a new profile.

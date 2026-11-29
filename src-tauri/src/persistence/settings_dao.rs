@@ -26,7 +26,7 @@ impl SettingsDAO for JsonSettingsDAO {
     async fn load(&self) -> Result<AppSettings, AppError> {
         match self.store.read::<AppSettings>(SETTINGS_FILE).await {
             Ok(s) => Ok(s),
-            Err(AppError::Io { source, .. }) if source.contains("not found") => Ok(AppSettings::default()),
+            Err(AppError::Io { reason, .. }) if reason.contains("not found") => Ok(AppSettings::default()),
             Err(e) => Err(e),
         }
     }

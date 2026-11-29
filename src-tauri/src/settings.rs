@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// App settings — mirrors `AppSettings` from the Swift engine.
 /// Persisted as JSON via `SettingsDAO`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub version: i32,
     pub general: General,
@@ -10,7 +10,7 @@ pub struct AppSettings {
     pub tunnel: TunnelDefaults,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct General {
     pub launch_at_login: bool,
     pub show_menu_bar_icon: bool,
@@ -25,13 +25,13 @@ pub enum Theme {
     Dark,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SshConfig {
     pub config_path: String,
     pub resolve_includes: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TunnelDefaults {
     pub default_auto_reconnect: bool,
     pub default_port_conflict_check: bool,
@@ -39,7 +39,7 @@ pub struct TunnelDefaults {
     pub backoff_policy: BackoffPolicy,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BackoffPolicy {
     pub initial_delay_ms: u64,
     pub multiplier: f64,

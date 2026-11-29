@@ -14,18 +14,19 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "janus-ssh"
 path = "src/main.rs"
+required-features = ["gui"]
 
 [build-dependencies]
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
-tauri = { version = "2.1", features = ["tray-icon", "macos-private-api"] }
-tauri-plugin-log = "2.0"
-tauri-plugin-os = "2.0"
-tauri-plugin-process = "2.0"
-tauri-plugin-shell = "2.0"
-tauri-plugin-store = "2.1"
-tauri-plugin-dialog = "2.0"
+tauri = { version = "2.1", features = ["tray-icon", "macos-private-api"], optional = true }
+tauri-plugin-log = { version = "2.0", optional = true }
+tauri-plugin-os = { version = "2.0", optional = true }
+tauri-plugin-process = { version = "2.0", optional = true }
+tauri-plugin-shell = { version = "2.0", optional = true }
+tauri-plugin-store = { version = "2.1", optional = true }
+tauri-plugin-dialog = { version = "2.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
@@ -44,8 +45,22 @@ tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [features]
-default = ["custom-protocol"]
-custom-protocol = ["tauri/custom-protocol"]
+default = ["custom-protocol", "gui"]
+# The Tauri shell (`tauri::generate_context!`) needs `frontendDist` to exist, and
+# the whole `tauri` dependency tree needs Linux system libraries (webkit2gtk /
+# javascriptcore-rs-sys) to build at all. CI's rust job does not build the
+# frontend, so tests run with `--no-default-features` and the shell — together
+# with every Tauri dependency — is compiled out.
+gui = [
+  "dep:tauri",
+  "dep:tauri-plugin-dialog",
+  "dep:tauri-plugin-log",
+  "dep:tauri-plugin-os",
+  "dep:tauri-plugin-process",
+  "dep:tauri-plugin-shell",
+  "dep:tauri-plugin-store",
+]
+custom-protocol = ["gui", "tauri/custom-protocol"]
 
 [profile.dev]
 incremental = true

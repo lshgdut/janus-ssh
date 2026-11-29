@@ -8,7 +8,7 @@ use crate::ssh::ssh_process_manager::SshProcessManaging;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 /// TunnelService — tunnel lifecycle orchestrator. Mirrors Swift engine `TunnelService`.

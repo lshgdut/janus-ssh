@@ -5,7 +5,7 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -108,6 +108,7 @@ impl SshProcessManaging for SshProcessManager {
         let (tx, rx) = mpsc::channel::<SshEvent>(256);
 
         // stdout reader
+        let tx2 = tx.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
@@ -116,7 +117,6 @@ impl SshProcessManaging for SshProcessManager {
         });
 
         // stderr reader
-        let tx2 = tx.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
@@ -126,7 +126,7 @@ impl SshProcessManaging for SshProcessManager {
 
         // Track PID for synchronous terminate_all_now
         if pid > 0 {
-            self.live_pids.lock().await.insert(profile_id, pid);
+            self.live_pids.lock().await.insert(profile_id, pid as i32);
         }
 
         Ok(SshProcessHandle { id: profile_id, pid: Some(pid as i32), events: rx, child })

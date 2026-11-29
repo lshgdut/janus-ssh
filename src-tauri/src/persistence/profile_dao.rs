@@ -31,7 +31,7 @@ impl ProfileDAO for JsonProfileDAO {
     async fn load_all(&self) -> Result<Vec<Profile>, AppError> {
         match self.store.read::<VersionedEnvelope<Vec<Profile>>>(PROFILES_FILE).await {
             Ok(envelope) => Ok(envelope.data),
-            Err(AppError::Io { source, .. }) if source.contains("not found") => Ok(Vec::new()),
+            Err(AppError::Io { reason, .. }) if reason.contains("not found") => Ok(Vec::new()),
             Err(e) => Err(e),
         }
     }

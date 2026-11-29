@@ -21,7 +21,7 @@ impl SshConfigService {
         let content = match tokio::fs::read_to_string(&self.config_path).await {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(AppError::Io { path: self.config_path.display().to_string(), source: e.to_string() }),
+            Err(e) => return Err(AppError::Io { path: self.config_path.display().to_string(), reason: e.to_string() }),
         };
         Ok(parse_ssh_config(&content))
     }
