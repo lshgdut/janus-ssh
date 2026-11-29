@@ -85,14 +85,52 @@ impl CliOutcome {
         Self::usage_error(&usage(message))
     }
 
+    /// A failure that still carries a payload on stdout.
+    ///
+    /// Some commands answer with a *result* that is not a success — a host
+    /// that cannot be reached, for instance. The payload stays on stdout
+    /// (and in `--json`); the exit code says the operation did not work.
+    /// The error itself goes to stderr, like every other error.
+    pub fn failed_with_output(stdout: String, err: &AppError) -> Self {
+        let message = message_of(err);
+        Self::failed_with(exit_code_for(err), stdout, Some(err.kind()), message)
+    }
+
     fn failed(exit_code: i32, kind: Option<String>, message: String) -> Self {
+        Self::failed_with(exit_code, String::new(), kind, message)
+    }
+
+    fn failed_with(
+        exit_code: i32,
+        stdout: String,
+        kind: Option<String>,
+        message: String,
+    ) -> Self {
         Self {
             exit_code,
-            stdout: String::new(),
+            stdout,
             stderr: format!("error: {message}\n"),
             kind,
             message: Some(message),
         }
+    }
+}
+
+/// Run a future on a runtime of its own.
+///
+/// The CLI is a synchronous program: a command that needs async work
+/// builds its own runtime and blocks on it.
+///
+/// **Must not be called from inside another runtime** — `Runtime::block_on`
+/// panics when it is called from within another runtime's context (see
+/// [`run`]).
+pub fn block_on<F: std::future::Future<Output = CliOutcome>>(fut: F) -> CliOutcome {
+    match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt.block_on(fut),
+        Err(e) => CliOutcome::error(&AppError::Io {
+            path: "<runtime>".into(),
+            reason: e.to_string(),
+        }),
     }
 }
 
@@ -137,6 +175,12 @@ pub fn exit_code_for(err: &AppError) -> i32 {
         // The engine is running but cannot be reached — also a runtime
         // error: spec §8 maps "engine unavailable" to 1.
         AppError::EngineUnreachable { .. } => 1,
+        // The alias is not one of the SSH config's hosts. The invocation
+        // named a host that does not exist — the same class as "profile
+        // not found" (spec §8), so: a runtime error (1), not a usage
+        // error. The user may well have mistyped the name, but nothing
+        // about the *invocation* is wrong.
+        AppError::SshHostUnknown { .. } => 1,
         _ => 1,
     }
 }
@@ -154,6 +198,10 @@ fn message_of(err: &AppError) -> String {
         // ("engine busy — another janus-ssh engine is running"), so the CLI
         // prints its own wording as it is (spec §8 wants "engine busy").
         AppError::LockUnavailable { resource } => resource.clone(),
+        // The alias the user typed is not one of the SSH config's hosts.
+        // The CLI says it in its own words: the *name* is what is wrong,
+        // not the host.
+        AppError::SshHostUnknown { alias } => format!("unknown host alias: {alias}"),
         other => other.to_string(),
     }
 }

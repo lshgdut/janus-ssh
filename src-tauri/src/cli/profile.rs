@@ -10,7 +10,7 @@ use crate::cli::forwards::{parse_assignment, parse_forward_spec, Assignment};
 use crate::cli::output::{json_line, render_table};
 use crate::cli::owner::Owner;
 use crate::cli::resolve::resolve_target;
-use crate::cli::CliOutcome;
+use crate::cli::{block_on, CliOutcome};
 use crate::domain::{Behavior, PortForward, Profile};
 use crate::error::AppError;
 use crate::ipc::lock::EngineLock;
@@ -51,24 +51,19 @@ pub fn run(cmd: ProfileCommand) -> CliOutcome {
     })
 }
 
-fn block_on<F: std::future::Future<Output = CliOutcome>>(fut: F) -> CliOutcome {
-    match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt.block_on(fut),
-        Err(e) => CliOutcome::error(&AppError::Io {
-            path: "<runtime>".into(),
-            reason: e.to_string(),
-        }),
-    }
-}
-
 /// Where a command reads and writes the profiles.
 enum Writer {
     /// A running engine owns the data — every change goes through IPC.
     Engine(EngineLink),
     /// No engine — this process writes the files.
     ///
-    /// The lock is held for as long as the writer lives, so no engine can
-    /// start (or write) while the change is in flight.
+    /// The lock is held for as long as the writer lives.
+    ///
+    /// **Precondition:** the engine holds `engine.lock` for its entire
+    /// lifetime — until that is true, an engine started by another means
+    /// could still write the files concurrently, and the two would fork
+    /// silently (spec §4.2, risk R4). No engine role exists yet, so
+    /// today the lock only keeps *another CLI* out. See the daemon task.
     Offline {
         /// Keeps the engine lock for as long as the writer lives.
         _lock: EngineLock,
