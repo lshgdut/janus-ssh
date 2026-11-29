@@ -10,12 +10,13 @@
 
 use janus_ssh_lib::error::AppError;
 use janus_ssh_lib::ipc::client::IpcClient;
+use janus_ssh_lib::ipc::endpoint::Endpoint;
 use janus_ssh_lib::ipc::method;
 use janus_ssh_lib::ipc::server::{bind_unix, generate_token, serve, ServerContext};
 use janus_ssh_lib::ipc::ServerFrame;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -38,6 +39,18 @@ struct TestServer {
 
 /// Start a server with the given role and connect a client to it.
 async fn start_server_with_role(role: &str) -> TestServer {
+    start_server_with_callback(role, None).await
+}
+
+/// Start a server that reports every mutating call to `on_mutated`.
+///
+/// The GUI role uses that callback to push a `janus:state-changed` event to
+/// the frontend (spec §9.3) — it is the whole mechanism by which a change
+/// made in a terminal reaches the open window.
+async fn start_server_with_callback(
+    role: &str,
+    on_mutated: Option<Box<dyn Fn(&str) + Send + Sync>>,
+) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = tempfile::tempdir().unwrap();
     let svc = janus_ssh_lib::engine::bootstrap(data_dir.path()).await.unwrap();
@@ -50,7 +63,7 @@ async fn start_server_with_role(role: &str) -> TestServer {
         role: role.into(),
         started_at: chrono::Utc::now(),
         token: TEST_TOKEN.into(),
-        on_mutated: None,
+        on_mutated,
     });
 
     let (shutdown, rx) = watch::channel(false);
@@ -246,6 +259,113 @@ async fn create_and_list_profiles_over_ipc() {
         .await
         .unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_mutating_call_is_reported_so_the_gui_can_refresh() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let mut server = start_server_with_callback(
+        "gui",
+        Some(Box::new(move |method: &str| {
+            recorder.lock().unwrap().push(method.to_string());
+        })),
+    )
+    .await;
+
+    // A read changes nothing — it must not report a mutation.
+    server.client.call(method::LIST_PROFILES, json!({})).await.unwrap();
+
+    server
+        .client
+        .call(
+            method::CREATE_PROFILE,
+            json!({
+                "name": "alpha",
+                "ssh_host_alias": "example",
+                "forwards": [],
+                "behavior": { "enabled": true, "auto_reconnect": true, "auto_start": false },
+            }),
+        )
+        .await
+        .unwrap();
+
+    // The callback runs after the reply is written, so it can lag a little.
+    for _ in 0..100 {
+        let reported = seen.lock().unwrap().len();
+        if reported > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let reported = seen.lock().unwrap().clone();
+    assert_eq!(
+        reported,
+        vec![method::CREATE_PROFILE.to_string()],
+        "only the mutating call may be reported"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_mutation_is_not_reported() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let mut server = start_server_with_callback(
+        "gui",
+        Some(Box::new(move |method: &str| {
+            recorder.lock().unwrap().push(method.to_string());
+        })),
+    )
+    .await;
+
+    let missing = uuid::Uuid::new_v4().to_string();
+    let err = server
+        .client
+        .call(method::DELETE_PROFILE, json!({ "id": missing }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("profile not found"), "got: {err}");
+
+    // Give the server the time it would need to report it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let reported = seen.lock().unwrap().clone();
+    assert!(
+        reported.is_empty(),
+        "a call that changed nothing must not be reported: {reported:?}"
+    );
+}
+
+/// The GUI is an engine the CLI has to be able to find — the endpoint file
+/// is the only thing that says where to connect and how to authenticate
+/// (spec §4.3).
+#[tokio::test]
+async fn the_gui_role_registers_itself_for_the_cli() {
+    let run_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let svc = janus_ssh_lib::engine::bootstrap(data_dir.path()).await.unwrap();
+
+    let (_listener, ctx) = janus_ssh_lib::ipc::server::register(
+        Arc::new(svc),
+        janus_ssh_lib::ipc::role::GUI,
+        run_dir.path(),
+        None,
+    )
+    .unwrap();
+
+    let endpoint = Endpoint::read(run_dir.path()).unwrap();
+    assert_eq!(endpoint.role, "gui");
+    assert_eq!(endpoint.pid, std::process::id());
+    assert_eq!(endpoint.transport, "unix");
+    // The token in the file is the one the server expects — otherwise the
+    // CLI would be turned away at the handshake.
+    assert_eq!(endpoint.token, ctx.token);
+    assert!(!endpoint.token.is_empty());
+    // The address must be the socket that is actually listening.
+    let socket = run_dir.path().join(janus_ssh_lib::ipc::SOCKET_FILE);
+    assert_eq!(endpoint.addr, socket.display().to_string());
+    assert!(socket.exists(), "the socket must be there when the file is");
 }
 
 #[tokio::test]

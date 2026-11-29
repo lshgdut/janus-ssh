@@ -123,6 +123,33 @@ impl Endpoint {
     }
 }
 
+/// Remove an engine's registration — the endpoint file and the socket.
+///
+/// The endpoint file is what tells the CLI that an engine is running, and
+/// the socket is where it connects. Both belong to the engine alone: the
+/// caller has to hold the engine lock, so nobody can have taken them over
+/// (spec §4.2).
+///
+/// A missing file is not an error — there is nothing left to remove.
+pub fn remove_registration(run_dir: &Path) -> Result<(), AppError> {
+    let endpoint = Endpoint::remove(run_dir);
+    let socket = remove_socket(run_dir);
+    endpoint.and(socket)
+}
+
+/// Remove the engine socket — a missing socket is not an error.
+fn remove_socket(run_dir: &Path) -> Result<(), AppError> {
+    let path = run_dir.join(crate::ipc::SOCKET_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(AppError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        }),
+    }
+}
+
 #[cfg(unix)]
 fn set_dir_permissions(path: &Path) -> Result<(), AppError> {
     use std::os::unix::fs::PermissionsExt;
@@ -178,4 +205,42 @@ fn write_tmp_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
             })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_endpoint() -> Endpoint {
+        Endpoint {
+            version: ENDPOINT_VERSION,
+            pid: 4242,
+            role: "gui".into(),
+            transport: "unix".into(),
+            addr: "/tmp/engine.sock".into(),
+            token: "deadbeef".into(),
+            started_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn removing_a_registration_removes_the_endpoint_and_the_socket() {
+        // The GUI does this on its way out — leaving the endpoint file
+        // behind would make the CLI believe an engine is running.
+        let dir = tempfile::tempdir().unwrap();
+        sample_endpoint().write(dir.path()).unwrap();
+        let socket = dir.path().join(crate::ipc::SOCKET_FILE);
+        std::fs::write(&socket, b"").unwrap();
+
+        remove_registration(dir.path()).unwrap();
+
+        assert!(!Endpoint::path(dir.path()).exists());
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn removing_a_registration_that_is_not_there_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        remove_registration(dir.path()).unwrap();
+    }
 }

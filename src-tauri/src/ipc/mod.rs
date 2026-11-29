@@ -27,6 +27,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 /// Wire protocol version. Bump on incompatible frame changes.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Socket file name inside the run directory (spec §5.1).
+pub const SOCKET_FILE: &str = "engine.sock";
+
 /// Process roles (spec §4.1).
 pub mod role {
     /// The Tauri GUI process.

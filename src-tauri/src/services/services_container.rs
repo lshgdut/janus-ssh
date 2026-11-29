@@ -20,6 +20,12 @@ use tracing::info;
 ///
 /// Service methods return `Result<T, AppError>`. Tauri commands access via
 /// `app_handle.state::<ServicesContainer>()`.
+///
+/// **Cloneable, and a clone is not a second engine.** Every field is
+/// already an `Arc`, so a shallow copy points at the very same service
+/// instances: the Tauri commands and the local IPC server share one
+/// engine (spec §4.2).
+#[derive(Clone)]
 pub struct ServicesContainer {
     // DAOs
     pub profile_dao: Arc<dyn ProfileDAO>,
