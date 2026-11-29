@@ -1,0 +1,350 @@
+//! The `tunnel` and `daemon` subcommands without an engine.
+//!
+//! Every assertion here is **offline**: no daemon is started, no ssh
+//! process is spawned. That is the point — these are the paths a script
+//! hits when the app is not running, and the ones that must *not* leave a
+//! background process behind.
+//!
+//! `JANUS_DATA_DIR` is a **process-wide** environment variable, so the
+//! tests in this file cannot run in parallel. Every test takes the lock
+//! first.
+
+use janus_ssh_lib::cli::{run, CliOutcome};
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Serializes the tests — they all write the same environment variable.
+static ENV: Mutex<()> = Mutex::new(());
+
+fn run_argv(args: &[&str]) -> CliOutcome {
+    let mut argv = vec!["janus-ssh".to_string()];
+    argv.extend(args.iter().map(|s| s.to_string()));
+    run(argv)
+}
+
+/// The daemon's registration file — its presence means an engine is there.
+fn endpoint_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("run").join("engine.json")
+}
+
+/// No engine was started.
+#[track_caller]
+fn assert_no_engine(dir: &Path) {
+    assert!(
+        !endpoint_path(dir).exists(),
+        "the command must not have started a daemon"
+    );
+}
+
+#[test]
+fn tunnel_and_daemon_commands_without_an_engine() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let status = run_argv(&["tunnel", "status"]);
+    assert_eq!(status.exit_code, 0, "stderr: {}", status.stderr);
+    assert!(
+        status.stdout.contains("no tunnels"),
+        "stdout: {}",
+        status.stdout
+    );
+
+    let start = run_argv(&["tunnel", "start", "nope"]);
+    assert_eq!(start.exit_code, 1);
+    assert!(start.stderr.contains("not found"), "stderr: {}", start.stderr);
+
+    let daemon = run_argv(&["daemon", "status"]);
+    assert_eq!(daemon.exit_code, 0, "stderr: {}", daemon.stderr);
+    assert!(
+        daemon.stdout.contains("not running"),
+        "stdout: {}",
+        daemon.stdout
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// A name that does not exist must not bring a daemon with it.
+#[test]
+fn starting_an_unknown_profile_does_not_start_a_daemon() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let start = run_argv(&["tunnel", "start", "nope"]);
+    assert_eq!(start.exit_code, 1, "stderr: {}", start.stderr);
+    assert_eq!(start.kind.as_deref(), Some("ProfileNotFound"));
+    assert!(start.stderr.contains("not found"), "stderr: {}", start.stderr);
+    assert_no_engine(dir.path());
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// The engine skips a disabled profile silently — the CLI must not.
+#[test]
+fn a_disabled_profile_is_refused_without_starting_a_daemon() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let add = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "off",
+        "--host",
+        "localhost",
+        "--set",
+        "behavior.enabled=false",
+    ]);
+    assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
+
+    let start = run_argv(&["tunnel", "start", "off"]);
+    assert_eq!(start.exit_code, 1, "stdout: {}", start.stdout);
+    assert_eq!(start.kind.as_deref(), Some("ProfileDisabled"));
+    assert!(
+        start.stderr.contains("is disabled"),
+        "stderr: {}",
+        start.stderr
+    );
+    assert_no_engine(dir.path());
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// Stopping what is not running is a success — idempotent, so a script can
+/// call `stop` without asking `status` first.
+#[test]
+fn stopping_a_tunnel_that_is_not_running_is_a_success() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let add = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "demo",
+        "--host",
+        "localhost",
+    ]);
+    assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
+
+    let stop = run_argv(&["tunnel", "stop", "demo"]);
+    assert_eq!(stop.exit_code, 0, "stderr: {}", stop.stderr);
+    assert!(
+        stop.stdout.contains("is not running"),
+        "stdout: {}",
+        stop.stdout
+    );
+    // A daemon would have nothing to stop — it must not be started.
+    assert_no_engine(dir.path());
+
+    // A profile that does not exist is a different answer: a runtime
+    // error, not an idempotent success.
+    let missing = run_argv(&["tunnel", "stop", "nope"]);
+    assert_eq!(missing.exit_code, 1, "stderr: {}", missing.stderr);
+    assert_eq!(missing.kind.as_deref(), Some("ProfileNotFound"));
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// `stop-all` without an engine stops nothing — and starts nothing.
+#[test]
+fn stopping_everything_without_an_engine_does_not_start_a_daemon() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let stop = run_argv(&["tunnel", "stop-all"]);
+    assert_eq!(stop.exit_code, 0, "stderr: {}", stop.stderr);
+    assert!(
+        stop.stdout.contains("no tunnels running"),
+        "stdout: {}",
+        stop.stdout
+    );
+    assert_no_engine(dir.path());
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// Without an engine the status is a degraded view: the PID registry the
+/// last engine left behind.
+#[test]
+fn the_status_falls_back_to_the_pid_registry() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let registry = serde_json::json!([{
+        "pid": 4242,
+        "exe_path": "/usr/bin/ssh",
+        "profile_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+        "started_at": "2026-11-29T10:00:00Z",
+    }]);
+    std::fs::write(
+        dir.path().join("managed_pids.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+
+    let status = run_argv(&["tunnel", "status"]);
+    assert_eq!(status.exit_code, 0, "stderr: {}", status.stderr);
+    assert!(status.stdout.contains("4242"), "stdout: {}", status.stdout);
+    assert!(
+        status.stdout.contains("3f2504e0-4f89-41d3-9a0c-0305e82c3301"),
+        "stdout: {}",
+        status.stdout
+    );
+    assert_no_engine(dir.path());
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// Stopping a daemon that is not there is a success too.
+#[test]
+fn stopping_a_daemon_that_is_not_running_is_a_success() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let stop = run_argv(&["daemon", "stop"]);
+    assert_eq!(stop.exit_code, 0, "stderr: {}", stop.stderr);
+    assert!(
+        stop.stdout.contains("not running"),
+        "stdout: {}",
+        stop.stdout
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// A **live** ssh process must block a second start.
+///
+/// That is the whole point of the check: a second `start()` bumps the
+/// engine's generation counter, and the first observation task then drops
+/// every event from the original process — the ssh process outlives its
+/// supervision (spec §7.2, risk R8).
+#[cfg(unix)]
+#[test]
+fn a_live_ssh_process_blocks_a_second_start() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let add = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "demo",
+        "--host",
+        "localhost",
+    ]);
+    assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
+
+    // The registry is keyed by the profile's id.
+    let raw = std::fs::read_to_string(dir.path().join("profiles.json")).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let profile_id = written["profiles"][0]["id"].as_str().unwrap().to_string();
+
+    // A process that stays alive, standing in for the ssh process.
+    let mut dummy = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = dummy.id() as i32;
+
+    let registry = serde_json::json!([{
+        "pid": pid,
+        "exe_path": "/usr/bin/ssh",
+        "profile_id": profile_id,
+        "started_at": "2026-11-29T10:00:00Z",
+    }]);
+    std::fs::write(
+        dir.path().join("managed_pids.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+
+    let start = run_argv(&["tunnel", "start", "demo"]);
+    assert_eq!(start.exit_code, 1, "stdout: {}", start.stdout);
+    assert_eq!(start.kind.as_deref(), Some("ProfileAlreadyRunning"));
+    assert!(
+        start
+            .stderr
+            .contains(&format!("is already running (pid {pid})")),
+        "stderr: {}",
+        start.stderr
+    );
+    // The daemon must not even have been started.
+    assert_no_engine(dir.path());
+
+    let _ = dummy.kill();
+    let _ = dummy.wait();
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// A **dead** ssh process must not block a start.
+///
+/// The engine's tunnel state can lag behind reality — its observation task
+/// only learns that the ssh process died if the process manager reports
+/// the exit — and a start must not be blocked by a pid that no longer
+/// exists.
+///
+/// The liveness check itself is a unit test in `cli/tunnel.rs`. Walking the
+/// whole CLI through here would have to start a daemon (the test binary is
+/// not `janus-ssh`), which costs the five-second spawn timeout — so the
+/// end-to-end half of this is verified with the real binary instead.
+#[cfg(unix)]
+#[test]
+fn a_dead_ssh_process_does_not_block_a_start() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let add = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "demo",
+        "--host",
+        "localhost",
+    ]);
+    assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
+
+    let raw = std::fs::read_to_string(dir.path().join("profiles.json")).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let profile_id = written["profiles"][0]["id"].as_str().unwrap().to_string();
+
+    // A pid that is certainly not running.
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let pid = dead.id() as i32;
+    dead.wait().unwrap();
+
+    let registry = serde_json::json!([{
+        "pid": pid,
+        "exe_path": "/usr/bin/ssh",
+        "profile_id": profile_id,
+        "started_at": "2026-11-29T10:00:00Z",
+    }]);
+    std::fs::write(
+        dir.path().join("managed_pids.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+
+    // The "already running" check must not fire: the recorded pid is gone.
+    // The start then goes on to look for an engine, which is where it
+    // stops in this environment.
+    let start = run_argv(&["tunnel", "start", "demo"]);
+    assert_ne!(
+        start.kind.as_deref(),
+        Some("ProfileAlreadyRunning"),
+        "a dead pid must not block a start: stderr: {}",
+        start.stderr
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
