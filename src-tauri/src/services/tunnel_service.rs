@@ -66,10 +66,17 @@ impl TunnelService {
         self.user_requested_stop.lock().await.remove(&profile_id);
 
         match self.launch(profile_id, None).await? {
-            Some((handle, generation)) => self.observe(handle, profile_id, generation),
+            LaunchOutcome::Started { handle, generation } => {
+                self.observe(handle, profile_id, generation)
+            }
             // A disabled profile is skipped silently — the GUI relies on
             // it (the command answers "nothing was started").
-            None => {}
+            LaunchOutcome::Disabled => {}
+            // The user stopped it while it was starting — the stop path
+            // owns the state.
+            LaunchOutcome::Stopped => {}
+            // Nobody else can supersede a manual start.
+            LaunchOutcome::Superseded => {}
         }
         Ok(())
     }
@@ -82,20 +89,21 @@ impl TunnelService {
     /// the meantime: without it a reconnect and a manual start could both
     /// spawn an ssh process, and the first one would be orphaned.
     ///
-    /// Returns the process handle and the generation it belongs to — the
-    /// caller watches the process with [`TunnelService::observe`].
+    /// Returns what the launch did — the process handle and the generation
+    /// it belongs to (the caller watches the process with
+    /// [`TunnelService::observe`]), or the reason there is nothing to watch.
     async fn launch(
         &self,
         profile_id: Uuid,
         expected_generation: Option<u64>,
-    ) -> Result<Option<(SshProcessHandle, u64)>, AppError> {
+    ) -> Result<LaunchOutcome, AppError> {
         let profile = {
             let ps = self.profile_service.read().await;
             ps.get(&profile_id).await.ok_or_else(|| AppError::ProfileNotFound { id: profile_id.to_string() })?
         };
         if !profile.behavior.enabled {
             info!(profile_id = %profile_id, "profile disabled, skipping start");
-            return Ok(None);
+            return Ok(LaunchOutcome::Disabled);
         }
 
         // Build command
@@ -115,7 +123,7 @@ impl TunnelService {
             // process runs.
             if self.user_requested_stop.lock().await.contains(&profile_id) {
                 info!(profile_id = %profile_id, "not starting: the user stopped the tunnel");
-                return Ok(None);
+                return Ok(LaunchOutcome::Stopped);
             }
             let cur = g.get(&profile_id).copied().unwrap_or(0);
             if let Some(expected) = expected_generation {
@@ -123,7 +131,7 @@ impl TunnelService {
                     // Somebody else has restarted this profile in the
                     // meantime — their ssh process is the live one.
                     info!(profile_id = %profile_id, "the tunnel was restarted already — not reconnecting");
-                    return Ok(None);
+                    return Ok(LaunchOutcome::Superseded);
                 }
             }
             let next = cur + 1;
@@ -141,8 +149,13 @@ impl TunnelService {
         // started is ours, so it is terminated here.
         if self.user_requested_stop.lock().await.contains(&profile_id) {
             info!(profile_id = %profile_id, "the tunnel was stopped while it was starting — killing it");
-            self.ssh_manager.terminate(profile_id).await.ok();
-            return Ok(None);
+            // **This launch's own process** — not whatever happens to be
+            // registered for the profile: a newer process may have taken
+            // the slot, and killing that one would be a bug of its own.
+            if let Some(pid) = pid {
+                self.ssh_manager.terminate_pid(profile_id, pid).await.ok();
+            }
+            return Ok(LaunchOutcome::Stopped);
         }
 
         // Track managed PID
@@ -163,7 +176,7 @@ impl TunnelService {
             });
         }
 
-        Ok(Some((handle, generation)))
+        Ok(LaunchOutcome::Started { handle, generation })
     }
 
     /// Watch an ssh process and record what happens to it.
@@ -177,12 +190,10 @@ impl TunnelService {
     /// generation of the task no longer matches the profile's, so the dead
     /// first process cannot flip the state of the live one.
     fn observe(self: &Arc<Self>, mut handle: SshProcessHandle, profile_id: Uuid, generation: u64) {
-        let reconn = self.reconnect.clone();
         let managed = self.managed_pid.clone();
         let tunnels = self.tunnels.clone();
         let generations = self.generations.clone();
         let user_stopped = self.user_requested_stop.clone();
-        let profile_service = self.profile_service.clone();
         let service = Arc::clone(self);
         let pid = handle.pid;
         // When the process came up — the proxy for how long it lived.
@@ -216,12 +227,51 @@ impl TunnelService {
 
                         let success = exit_code == Some(0);
                         let now = chrono::Utc::now();
+
+                        // **Does the tunnel come back?**
+                        //
+                        // The decision is made **before** the state is
+                        // written: the write below has to know whether the
+                        // tunnel is `Reconnecting` (a retry is on its way)
+                        // or `Error` (nothing is coming).
+                        //
+                        // A **clean** exit counts as well: an ssh session
+                        // that ends by itself is a tunnel that is down, and
+                        // a tunnel that is supposed to stay up comes back.
+                        // The user's own stop is the one thing that ends a
+                        // tunnel for good.
+                        let retry_after = if user_stopped {
+                            None
+                        } else {
+                            service.plan_reconnect(profile_id, alive_from).await
+                        };
+
+                        // The state.
                         {
                             let mut t = tunnels.lock().await;
                             if let Some(tunnel) = t.get_mut(&profile_id) {
-                                if user_stopped {
-                                    // The user asked for it — a clean stop.
+                                if user_stopped || tunnel.state == TunnelState::Stopping {
+                                    // The user asked for it — and the
+                                    // process is gone, so the tunnel is
+                                    // stopped. (A stop that is already on
+                                    // its way owns the state: it is
+                                    // finished here, not reopened.)
                                     tunnel.mark_stopped(now);
+                                } else if retry_after.is_some() {
+                                    // The backoff window: the tunnel is
+                                    // down, and it is coming back. **The
+                                    // reason it went down is kept** — the
+                                    // user has to see why the tunnel is
+                                    // not up. A clean exit is not a fault,
+                                    // so it has no reason to keep.
+                                    let reason = if success {
+                                        None
+                                    } else {
+                                        Some(format!(
+                                            "ssh exited: code={exit_code:?} signal={signal:?}"
+                                        ))
+                                    };
+                                    tunnel.mark_reconnecting(now, reason);
                                 } else if success {
                                     // It ended by itself, and it ended
                                     // well. The state is written through
@@ -242,34 +292,59 @@ impl TunnelService {
                         // The user asked for it — do not bring it back.
                         if user_stopped { return; }
 
-                        if !success {
-                            // A process that ran for a while was a
-                            // **working** tunnel: the failures that follow
-                            // each other are what the backoff counts. Its
-                            // next failure starts at the first step again.
-                            if alive_from.elapsed() >= WORKING_TUNNEL_THRESHOLD {
-                                reconn.reset_attempts(profile_id).await;
-                            }
-                            // The profile may want to be brought back.
-                            let profile = { profile_service.read().await.get(&profile_id).await };
-                            if let Some(p) = profile {
-                                if p.behavior.auto_reconnect {
-                                    let decision = reconn.on_process_exited(profile_id).await;
-                                    if let ReconnectDecision::Reconnect { after_ms } = decision {
-                                        let service = Arc::clone(&service);
-                                        let generation = current_gen;
-                                        tokio::spawn(async move {
-                                            service.reconnect(profile_id, generation, after_ms).await;
-                                        });
-                                    }
-                                }
-                            }
+                        if let Some(after_ms) = retry_after {
+                            let service = Arc::clone(&service);
+                            let generation = current_gen;
+                            tokio::spawn(async move {
+                                service.reconnect(profile_id, generation, after_ms).await;
+                            });
                         }
                         return;
                     }
                 }
             }
         });
+    }
+
+    /// Plan the next attempt — the delay before it, if there is one.
+    ///
+    /// `None` means "nothing is coming back": the profile does not want a
+    /// reconnect, or the attempt budget the user configured is used up.
+    ///
+    /// `alive_from` is when the ssh process came up. A process that ran
+    /// for a while was a **working** tunnel: the failures that follow
+    /// each other are what the backoff counts, so its next failure
+    /// starts at the first step again.
+    async fn plan_reconnect(
+        &self,
+        profile_id: Uuid,
+        alive_from: std::time::Instant,
+    ) -> Option<u64> {
+        let profile = { self.profile_service.read().await.get(&profile_id).await };
+        let profile = profile?;
+        if !profile.behavior.auto_reconnect {
+            return None;
+        }
+        if alive_from.elapsed() >= WORKING_TUNNEL_THRESHOLD {
+            self.reconnect.reset_attempts(profile_id).await;
+        }
+        match self.reconnect.on_process_exited(profile_id).await {
+            ReconnectDecision::Reconnect { after_ms } => Some(after_ms),
+            ReconnectDecision::Skip => None,
+        }
+    }
+
+    /// The retry chain is over — the tunnel is not coming back.
+    ///
+    /// The state must not keep saying `Reconnecting`: a tunnel that
+    /// promises a retry that is not on its way is a lie — and the
+    /// daemon's idle watchdog would believe it and keep a daemon alive
+    /// for a tunnel that is never coming back.
+    async fn give_up(&self, profile_id: Uuid, reason: impl Into<String>) {
+        let mut tunnels = self.tunnels.lock().await;
+        if let Some(tunnel) = tunnels.get_mut(&profile_id) {
+            tunnel.mark_failed(chrono::Utc::now(), reason);
+        }
     }
 
     /// Bring a tunnel back after its ssh process died.
@@ -288,19 +363,36 @@ impl TunnelService {
         }
 
         let profile = { self.profile_service.read().await.get(&profile_id).await };
-        let Some(profile) = profile else { return };
-        if !profile.behavior.enabled || !profile.behavior.auto_reconnect { return; }
+        let Some(profile) = profile else {
+            // The profile is gone — there is nothing to reconnect to.
+            self.give_up(profile_id, "the profile is gone").await;
+            return;
+        };
+        if !profile.behavior.enabled {
+            self.give_up(profile_id, "the profile is disabled").await;
+            return;
+        }
+        if !profile.behavior.auto_reconnect {
+            self.give_up(profile_id, "auto-reconnect is off").await;
+            return;
+        }
 
         // Only a tunnel that is still down may be brought back.
+        //
+        // `Reconnecting` counts: that is the state a tunnel is in while
+        // it waits for this very attempt.
         let state = { self.tunnels.lock().await.get(&profile_id).map(|t| t.state) };
-        if !matches!(state, Some(TunnelState::Error)) {
+        if !matches!(
+            state,
+            Some(TunnelState::Error) | Some(TunnelState::Reconnecting)
+        ) {
             info!(profile_id = %profile_id, "auto-reconnect cancelled: the tunnel is not down any more");
             return;
         }
 
         info!(profile = %profile.name, "auto-reconnect starting");
         match self.launch(profile_id, Some(generation)).await {
-            Ok(Some((handle, generation))) => {
+            Ok(LaunchOutcome::Started { handle, generation }) => {
                 self.observe(handle, profile_id, generation);
                 // The backoff is **not** reset here. The counter counts the
                 // failures that follow each other: resetting it here would
@@ -310,11 +402,28 @@ impl TunnelService {
                 // tunnel by hand, and when a tunnel that worked for a
                 // while dies again.
             }
-            // Somebody else got there first, or the profile was disabled in
-            // the meantime.
-            Ok(None) => {}
+            // Somebody else got there first — their ssh process is the
+            // live one.
+            Ok(LaunchOutcome::Superseded) => {}
+            // The user stopped it while it was starting — the stop path
+            // owns the state.
+            Ok(LaunchOutcome::Stopped) => {}
+            // The profile was disabled in the meantime.
+            Ok(LaunchOutcome::Disabled) => {
+                self.give_up(profile_id, "the profile is disabled").await;
+            }
             Err(e) => {
                 warn!(profile = %profile.name, error = %e, "auto-reconnect failed");
+                // The tunnel did not come up, and **no retry is armed**:
+                // the launch itself failed — the ssh binary is missing,
+                // the ssh config is broken. That is not "the server is
+                // down"; retrying it would only produce the same answer.
+                // The reason is what the user needs to see.
+                self.give_up(
+                    profile_id,
+                    format!("the ssh process could not be started: {e}"),
+                )
+                .await;
             }
         }
     }
@@ -349,7 +458,13 @@ impl TunnelService {
             // Already stopped — stopping it again is a no-op.
             Some(TunnelState::Stopped) => return Ok(()),
             // The ssh process is already gone; only the state is stale.
-            Some(TunnelState::Error) => {
+            //
+            // A tunnel that is **reconnecting** is in the same boat: its
+            // process died and the retry is waiting. The stop flag
+            // cancels the retry, and there is no process left to kill —
+            // so the tunnel is stopped right here instead of waiting for
+            // an observation task that will never come.
+            Some(TunnelState::Error) | Some(TunnelState::Reconnecting) => {
                 let mut tunnels = self.tunnels.lock().await;
                 if let Some(tunnel) = tunnels.get_mut(&profile_id) {
                     tunnel.mark_stopped(chrono::Utc::now());
@@ -428,7 +543,11 @@ impl TunnelService {
     /// The tunnels that are already down keep their diagnostics — an `Error`
     /// tunnel's `last_error` and a `Stopped` tunnel's `stopped_at` are the
     /// history the user wants to see (Swift engine's `stopAll`).
-    pub async fn stop_all(self: &Arc<Self>) -> Result<(), AppError> {
+    ///
+    /// Answers how many tunnels were stopped — the count has to be the
+    /// tunnels that were **stopped**, not the ones that happened to be
+    /// running a moment before the call.
+    pub async fn stop_all(self: &Arc<Self>) -> Result<usize, AppError> {
         let ids: Vec<Uuid> = {
             let tunnels = self.tunnels.lock().await;
             tunnels.keys().copied().collect()
@@ -446,6 +565,7 @@ impl TunnelService {
 
         let mut failed: Vec<Uuid> = Vec::new();
         let mut first_error: Option<AppError> = None;
+        let mut stopped = 0usize;
         for id in ids {
             // Only the live ones are stopped — the others keep their
             // diagnostics.
@@ -460,12 +580,15 @@ impl TunnelService {
             if !live {
                 continue;
             }
-            if let Err(e) = self.stop(id).await {
-                // One tunnel that refuses to stop must not keep the others
-                // running.
-                failed.push(id);
-                if first_error.is_none() {
-                    first_error = Some(e);
+            match self.stop(id).await {
+                Ok(()) => stopped += 1,
+                Err(e) => {
+                    // One tunnel that refuses to stop must not keep the others
+                    // running.
+                    failed.push(id);
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
                 }
             }
         }
@@ -484,9 +607,24 @@ impl TunnelService {
             // Something else went wrong — that is the more interesting
             // answer, and it is passed on as it is.
             Some(e) => Err(e),
-            None => Ok(()),
+            None => Ok(stopped),
         }
     }
+}
+
+/// What a launch did.
+enum LaunchOutcome {
+    /// The ssh process is up — the caller watches it.
+    Started {
+        handle: SshProcessHandle,
+        generation: u64,
+    },
+    /// The profile is disabled — nothing was started, on purpose.
+    Disabled,
+    /// The user stopped the tunnel while it was starting.
+    Stopped,
+    /// Somebody else has the tunnel: their ssh process is the live one.
+    Superseded,
 }
 
 /// How long a stop waits for the ssh process to go away.

@@ -29,5 +29,8 @@ pub async fn stop_tunnel(state: State<'_, ServicesContainer>, profile_id: String
 pub async fn stop_all_tunnels(state: State<'_, ServicesContainer>) -> Result<(), String> {
     api::stop_all_tunnels(state.inner())
         .await
+        // The count is for the CLI (it answers "how many tunnels were
+        // stopped"); the GUI does not need it.
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }

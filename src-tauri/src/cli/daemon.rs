@@ -307,8 +307,22 @@ mod runtime {
     /// Stop the tunnels and exit when the process is asked to terminate.
     fn spawn_signal_watchdog(shutdown_tx: watch::Sender<bool>) {
         tokio::spawn(async move {
-            wait_for_signal().await;
-            let _ = shutdown_tx.send(true);
+            match wait_for_signal().await {
+                Some(name) => {
+                    tracing::info!(signal = name, "shutting down");
+                    let _ = shutdown_tx.send(true);
+                }
+                None => {
+                    // **No signal could be listened for.** The daemon
+                    // cannot be stopped by a signal — but a daemon that
+                    // nobody can signal is still a daemon: it keeps
+                    // running, the idle watchdog still ends it when there
+                    // is nothing to do, and the tunnels it supervises keep
+                    // working. Exiting here would turn "the signal could
+                    // not be installed" into "the tunnels are gone".
+                    tracing::warn!("no signal could be listened for — the daemon cannot be stopped by a signal");
+                }
+            }
         });
     }
 
@@ -322,7 +336,10 @@ mod runtime {
     /// **Every signal is registered on its own.** A signal that cannot be
     /// listened for must not take the others down with it: the daemon
     /// still has to answer `SIGTERM` even when `SIGHUP` is refused.
-    async fn wait_for_signal() {
+    ///
+    /// `None` when **not one** signal could be listened for — the caller
+    /// has to decide what to do about it (the daemon keeps running).
+    async fn wait_for_signal() -> Option<&'static str> {
         use tokio::signal::unix::{signal, SignalKind};
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<&'static str>(4);
@@ -349,10 +366,7 @@ mod runtime {
         // last one is gone.
         drop(tx);
 
-        match rx.recv().await {
-            Some(name) => tracing::info!(signal = name, "shutting down"),
-            None => tracing::warn!("no signal could be listened for"),
-        }
+        rx.recv().await
     }
 
     /// How often the idle watchdog looks at the tunnels.

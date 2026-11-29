@@ -14,7 +14,7 @@ use crate::error::AppError;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
@@ -36,6 +36,10 @@ pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
 /// [`MAX_LOG_BYTES`]: the current one becomes `daemon.log.1` and a fresh
 /// one is started. Only the last one is kept — the daemon's log answers
 /// "what happened recently", it is not an archive.
+///
+/// The bound is enforced **while the daemon runs** as well — see
+/// [`FileSubscriber::rotate_if_oversized`]. Opening the file is not the
+/// only moment the size matters.
 pub fn open_log_file(path: &Path) -> std::io::Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -44,7 +48,7 @@ pub fn open_log_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
-/// Move an oversized log file out of the way.
+/// Move an oversized log file out of the way — when the file is opened.
 ///
 /// **Best effort**: a log file that cannot be rotated is still a log file
 /// — the daemon says so and carries on. Failing to open the log at all
@@ -58,15 +62,23 @@ fn rotate_if_oversized(path: &Path) {
     if size <= MAX_LOG_BYTES {
         return;
     }
-    let backup = path.with_extension("log.1");
-    // The old backup is replaced — only the last one is kept.
-    let _ = std::fs::remove_file(&backup);
-    if let Err(e) = std::fs::rename(path, &backup) {
+    if let Err(e) = rotate_log(path) {
         eprintln!(
             "janus-ssh: cannot rotate the log file {}: {e}",
             path.display()
         );
     }
+}
+
+/// Move the log file out of the way: it becomes `daemon.log.1`.
+///
+/// Only the last one is kept — the daemon's log answers "what happened
+/// recently", it is not an archive.
+fn rotate_log(path: &Path) -> std::io::Result<()> {
+    let backup = path.with_extension("log.1");
+    // The old backup is replaced — only the last one is kept.
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(path, &backup)
 }
 
 /// Install the file subscriber as the process's global subscriber.
@@ -83,6 +95,7 @@ pub fn install(path: &Path) -> Result<(), AppError> {
     })?;
     let level = level_from_env();
     let subscriber = FileSubscriber {
+        path: path.to_path_buf(),
         file: Arc::new(Mutex::new(file)),
         level,
     };
@@ -139,6 +152,8 @@ fn level_from(raw: &str) -> LevelFilter {
 
 /// A `tracing` subscriber that writes one line per event to a file.
 struct FileSubscriber {
+    /// Where the log lives — the file is rotated by path.
+    path: PathBuf,
     file: Arc<Mutex<File>>,
     level: LevelFilter,
 }
@@ -177,12 +192,49 @@ impl Subscriber for FileSubscriber {
         if let Ok(mut file) = self.file.lock() {
             let _ = writeln!(file, "{line}");
             let _ = file.flush();
+            // The bound is enforced **while the daemon runs**: a daemon
+            // that lives for days has to rotate its log as it goes, not
+            // only when it is started.
+            self.rotate_if_oversized(&mut file);
         }
     }
 
     fn enter(&self, _span: &Id) {}
 
     fn exit(&self, _span: &Id) {}
+}
+
+impl FileSubscriber {
+    /// Move the log file out of the way when it has grown past the bound,
+    /// and start a fresh one.
+    ///
+    /// **Best effort**: a log file that cannot be rotated is still a log
+    /// file — the daemon says so and carries on. A log that grows
+    /// unbounded is better than a log that stops.
+    fn rotate_if_oversized(&self, file: &mut File) {
+        let size = match file.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) => return,
+        };
+        if size <= MAX_LOG_BYTES {
+            return;
+        }
+        if let Err(e) = rotate_log(&self.path) {
+            eprintln!(
+                "janus-ssh: cannot rotate the log file {}: {e}",
+                self.path.display()
+            );
+            return;
+        }
+        // The old file is out of the way — open a fresh one in its place.
+        match OpenOptions::new().create(true).append(true).open(&self.path) {
+            Ok(fresh) => *file = fresh,
+            Err(e) => eprintln!(
+                "janus-ssh: cannot reopen the log file {}: {e}",
+                self.path.display()
+            ),
+        }
+    }
 }
 
 /// The fields of one event.
@@ -253,5 +305,40 @@ mod tests {
         // Nothing usable in the variable — the default.
         assert_eq!(level_from("janus_ssh_lib=trace"), LevelFilter::INFO);
         assert_eq!(level_from(""), LevelFilter::INFO);
+    }
+
+    /// The bound is enforced **while the daemon runs**.
+    ///
+    /// Rotating only when the log is opened bounds the file across
+    /// restarts — but a daemon that runs for a week would still grow
+    /// its log past the limit and keep going. The check belongs in the
+    /// subscriber's write path.
+    #[test]
+    fn the_log_is_rotated_while_it_is_written_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.log");
+        // A log that is already over the limit.
+        std::fs::write(&path, vec![b'x'; (MAX_LOG_BYTES + 1) as usize]).unwrap();
+
+        let file = OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        let subscriber = FileSubscriber {
+            path: path.clone(),
+            file: Arc::new(Mutex::new(file)),
+            level: LevelFilter::INFO,
+        };
+
+        {
+            let mut file = subscriber.file.lock().unwrap();
+            subscriber.rotate_if_oversized(&mut file);
+        }
+
+        // The old log is out of the way...
+        let backup = path.with_extension("log.1");
+        assert!(backup.exists(), "the oversized log was rotated");
+        // ... and a fresh one took its place.
+        assert!(
+            std::fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES,
+            "the new log starts empty"
+        );
     }
 }
