@@ -1,9 +1,8 @@
 use crate::domain::Profile;
 use crate::error::AppError;
 use crate::persistence::atomic_json_store::AtomicJsonStore;
-use crate::schema_version::{SchemaVersion, VersionedEnvelope};
+use crate::schema_version::{ProfileEnvelope, SchemaVersion};
 use async_trait::async_trait;
-use chrono::Utc;
 
 const PROFILES_FILE: &str = "profiles.json";
 
@@ -29,10 +28,23 @@ impl JsonProfileDAO {
 #[async_trait]
 impl ProfileDAO for JsonProfileDAO {
     async fn load_all(&self) -> Result<Vec<Profile>, AppError> {
-        match self.store.read::<VersionedEnvelope<Vec<Profile>>>(PROFILES_FILE).await {
-            Ok(envelope) => Ok(envelope.data),
-            Err(AppError::Io { reason, .. }) if reason.contains("not found") => Ok(Vec::new()),
-            Err(e) => Err(e),
+        let envelope = match self.store.read::<ProfileEnvelope>(PROFILES_FILE).await {
+            Ok(e) => e,
+            Err(AppError::Io { reason, .. }) if reason.contains("not found") => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+
+        let current = SchemaVersion::CURRENT.as_i32();
+        match SchemaVersion::from_i32(envelope.version) {
+            Some(_) => Ok(envelope.profiles),
+            None if envelope.version < current => Err(AppError::SchemaVersionTooOld {
+                found: envelope.version,
+                supported: current,
+            }),
+            None => Err(AppError::SchemaVersionTooNew {
+                found: envelope.version,
+                supported: current,
+            }),
         }
     }
 
@@ -43,23 +55,17 @@ impl ProfileDAO for JsonProfileDAO {
         } else {
             all.push(profile.clone());
         }
-        let envelope = VersionedEnvelope {
-            version: SchemaVersion::CURRENT,
-            updated_at: Utc::now(),
-            data: all,
-        };
-        self.store.write(PROFILES_FILE, &envelope).await
+        self.store
+            .write(PROFILES_FILE, &ProfileEnvelope::new(all))
+            .await
     }
 
     async fn delete(&self, id: &uuid::Uuid) -> Result<(), AppError> {
         let mut all = self.load_all().await?;
         all.retain(|p| p.id != *id);
-        let envelope = VersionedEnvelope {
-            version: SchemaVersion::CURRENT,
-            updated_at: Utc::now(),
-            data: all,
-        };
-        self.store.write(PROFILES_FILE, &envelope).await
+        self.store
+            .write(PROFILES_FILE, &ProfileEnvelope::new(all))
+            .await
     }
 
     async fn exists_name(&self, name: &str, excluding: Option<&uuid::Uuid>) -> Result<bool, AppError> {
