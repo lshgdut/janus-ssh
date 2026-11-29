@@ -24,6 +24,8 @@ struct TestServer {
     _shutdown: watch::Sender<bool>,
     socket: PathBuf,
     client: IpcClient,
+    /// The directory the socket lives in — dropping it deletes the socket.
+    _socket_dir: TempDir,
     /// The engine's data directory — the engine owns it.
     _data_dir: TempDir,
 }
@@ -63,6 +65,7 @@ async fn start_server_with_role(role: &str) -> TestServer {
         _shutdown: shutdown,
         socket,
         client,
+        _socket_dir: dir,
         _data_dir: data_dir,
     }
 }
@@ -125,6 +128,33 @@ async fn a_client_speaking_another_protocol_version_is_rejected() {
     });
     writer
         .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let frame: ServerFrame = serde_json::from_str(line.trim()).unwrap();
+    match frame {
+        ServerFrame::HelloRejected { reason } => {
+            assert!(
+                reason.contains("protocol"),
+                "the rejection must name the protocol, got: {reason}"
+            );
+        }
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_name_a_protocol_is_rejected() {
+    let server = start_server().await;
+
+    // An old client — no protocol field at all.
+    let stream = tokio::net::UnixStream::connect(&server.socket).await.unwrap();
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(reader);
+    writer
+        .write_all(b"{\"type\":\"hello\",\"token\":\"test-token\"}\n")
         .await
         .unwrap();
 
@@ -272,10 +302,14 @@ async fn engine_shutdown_stops_the_server() {
         .unwrap();
     assert!(value.is_null(), "got: {value}");
 
-    // The accept loop stops — a new connection must be refused.
+    // The accept loop stops — a new connection must be refused. The socket
+    // file itself stays (the daemon removes it on its way out), so the
+    // failure has to be "connection refused", not "no such file".
     for _ in 0..100 {
-        if tokio::net::UnixStream::connect(&server.socket).await.is_err() {
-            return;
+        match tokio::net::UnixStream::connect(&server.socket).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return,
+            Err(e) => panic!("the socket file must still be there — got {e}"),
+            Ok(_) => {}
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

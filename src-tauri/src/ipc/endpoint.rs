@@ -60,37 +60,12 @@ impl Endpoint {
         })?;
 
         {
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp_path).map_err(|e| AppError::Io {
-                path: tmp_path.display().to_string(),
-                reason: e.to_string(),
-            })?;
-            file.write_all(&bytes).map_err(|e| AppError::Io {
-                path: tmp_path.display().to_string(),
-                reason: e.to_string(),
-            })?;
-            file.sync_all().map_err(|e| AppError::Io {
-                path: tmp_path.display().to_string(),
-                reason: e.to_string(),
-            })?;
-            // fchmod on the open handle — the path form is subject to a
-            // rename race between open and chmod. The mode of a newly created
-            // file is masked by the process umask, and an already existing
-            // file keeps its old mode — pin it to 0600 either way.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| AppError::Io {
-                        path: tmp_path.display().to_string(),
-                        reason: e.to_string(),
-                    })?;
+            // Any early return has to take the temp file with it — a leftover
+            // `.engine.json.tmp` is litter that the next write would
+            // truncate anyway.
+            if let Err(e) = write_tmp_file(&tmp_path, &bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
             }
         }
 
@@ -116,12 +91,11 @@ impl Endpoint {
             reason: e.to_string(),
         })?;
         if endpoint.version != ENDPOINT_VERSION {
-            return Err(AppError::Io {
-                path: path.display().to_string(),
-                reason: format!(
-                    "unsupported endpoint version {} (expected {})",
-                    endpoint.version, ENDPOINT_VERSION
-                ),
+            // 版本太新要和 IO 错误分开 —— CLI 得靠它区分"引擎版本太新"和
+            // "没有引擎"，否则会报出误导性的 engine busy。
+            return Err(AppError::SchemaVersionTooNew {
+                found: endpoint.version as i32,
+                supported: ENDPOINT_VERSION as i32,
             });
         }
         Ok(endpoint)
@@ -156,5 +130,46 @@ fn set_dir_permissions(path: &Path) -> Result<(), AppError> {
 
 #[cfg(not(unix))]
 fn set_dir_permissions(_path: &Path) -> Result<(), AppError> {
+    Ok(())
+}
+
+/// Write the endpoint content to the temp file, private and durable.
+///
+/// The file is created with mode 0600 (not chmod-ed afterwards) — the token
+/// must never be world-readable, not even for the microseconds between
+/// `open` and `chmod`.
+fn write_tmp_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| AppError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    file.write_all(bytes).map_err(|e| AppError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    file.sync_all().map_err(|e| AppError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    // fchmod on the open handle — the path form is subject to a rename race
+    // between open and chmod. The mode of a newly created file is masked by
+    // the process umask, and an already existing file keeps its old mode —
+    // pin it to 0600 either way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| AppError::Io {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+    }
     Ok(())
 }
