@@ -55,10 +55,11 @@ impl EngineLink {
     /// Returns `Ok(None)` when no engine is running (no endpoint file, or the
     /// engine died and left a stale file behind).
     ///
-    /// **The endpoint file is only deleted after a *connection* failure** —
-    /// never merely because reading it failed. A version mismatch or a
-    /// permission error means an engine *is* there; deleting its registration
-    /// would make a live engine undiscoverable.
+    /// **The endpoint file is only deleted when nothing is listening on the
+    /// socket** — never merely because reading it failed, and never because
+    /// the handshake broke. A version mismatch, a permission error or a peer
+    /// that hung up mid-handshake means an engine *is* (or was) there;
+    /// deleting its registration would make a live engine undiscoverable.
     pub async fn open_existing() -> Result<Option<EngineLink>, AppError> {
         Self::open_existing_with_protocol(crate::ipc::PROTOCOL_VERSION).await
     }
@@ -77,13 +78,20 @@ impl EngineLink {
     /// | no endpoint file | — | yes (there is no engine) |
     /// | the endpoint file cannot be read (version too new/too old, IO) | **kept** | no |
     /// | the transport is not one this build speaks | **kept** | no |
-    /// | the engine is gone (the socket refused us) | **removed** (stale) | yes |
+    /// | nothing is listening on the socket (refused, or the socket is gone) | **removed** (stale) | yes |
+    /// | the handshake broke (the peer hung up, or the read/write failed) | **kept** | no |
+    /// | the connection could not even be tried (`EMFILE`, `EACCES`, …) | **kept** | no |
     /// | the engine is there but refused us (wrong token, protocol mismatch) | **kept** | no |
     ///
-    /// The two "engine is there" rows are the ones that used to be
+    /// The three "engine is there" rows are the ones that used to be
     /// swallowed: treating a *rejection* as "the engine is gone" deleted a
     /// live engine's registration and then wrote the profile files behind
     /// its back — two writers, a silent fork (spec §4.2).
+    ///
+    /// Only the "nothing is listening" row may delete the registration. It
+    /// is also the only row that says anything at all about the engine's
+    /// liveness: a broken handshake or a refused file descriptor proves
+    /// that the peer was there a moment ago, not that it is gone.
     pub async fn open_existing_with_protocol(
         protocol: u32,
     ) -> Result<Option<EngineLink>, AppError> {
@@ -114,17 +122,34 @@ impl EngineLink {
 
         match connect(&endpoint, protocol).await {
             Ok(client) => Ok(Some(EngineLink { client, endpoint })),
-            // The engine is gone: the socket could not be reached (or the
-            // peer died during the handshake — for our purposes the same
-            // thing, it cannot answer us any more). The endpoint file is
-            // stale — remove it so the next probe does not keep retrying a
-            // dead address (spec §4.2).
-            Err(AppError::Io { .. }) => {
+            // The engine is gone: nothing is listening on that address any
+            // more — the socket was removed, or the connection was refused.
+            // The endpoint file is stale; remove it so the next probe does
+            // not keep retrying a dead address (spec §4.2).
+            //
+            // This is the **only** failure that allows the removal. Every
+            // other one may describe an engine that is still running.
+            Err(AppError::EngineNotListening { .. }) => {
                 // Best-effort: if we cannot remove it, the next run will try
                 // again and fail to connect — same outcome.
                 let _ = crate::ipc::endpoint::Endpoint::remove(&run_dir);
                 Ok(None)
             }
+            // The connection came up but the handshake did not finish: the
+            // peer hung up on us, or the write/read failed. The peer was
+            // alive a moment ago — a half-open handshake says nothing about
+            // its liveness. Its registration is **kept** and the error
+            // propagates: the caller must not fall back to writing the files
+            // directly, that would leave the engine's memory and the CLI's
+            // disk as two writers.
+            Err(AppError::Io { path, reason }) => Err(unreachable_engine(&format!(
+                "the handshake with the engine failed ({path}): {reason}"
+            ))),
+            // We could not even try to connect (`EMFILE`, `EACCES`, a full
+            // backlog, …). The engine may well be running — we are the ones
+            // who are stuck. Same rule: keep the registration, refuse to
+            // write.
+            Err(e @ AppError::EngineUnreachable { .. }) => Err(e),
             // The engine is *there* and turned us away — a wrong token or a
             // protocol version it does not speak (`kind` is "InvalidToken" or
             // "ProtocolMismatch"). Its registration is **not** stale:
@@ -176,7 +201,13 @@ async fn connect(
 /// The socket transport does not exist on this platform yet (spec §5.1
 /// describes a TCP fallback that is not implemented), so the CLI cannot
 /// reach an engine at all.
+///
+/// `Debug` is derived here exactly like on Unix: `Writer` holds an
+/// `EngineLink`, so the day somebody derives `Debug` on `Writer` (or on
+/// anything else holding one), the Windows build must not fall over with
+/// "`EngineLink` doesn't implement `Debug`".
 #[cfg(not(unix))]
+#[derive(Debug)]
 pub struct EngineLink {
     _private: (),
 }

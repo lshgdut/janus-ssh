@@ -121,6 +121,19 @@ pub fn exit_code_for(err: &AppError) -> i32 {
         AppError::Remote {
             detail: Some(detail), ..
         } => exit_code_for(detail),
+        // The engine is not listening on its socket — the engine is gone.
+        // The invocation was fine, the operation could not be carried out:
+        // a runtime error (1).
+        //
+        // In practice this is consumed inside
+        // `EngineLink::open_existing` (it means "there is no engine", so
+        // the CLI may work on the files directly). It is classified here
+        // so that a leak from another path still exits 1 instead of
+        // falling through to an unknown default.
+        AppError::EngineNotListening { .. } => 1,
+        // The engine is running but cannot be reached — also a runtime
+        // error: spec §8 maps "engine unavailable" to 1.
+        AppError::EngineUnreachable { .. } => 1,
         _ => 1,
     }
 }
@@ -503,5 +516,35 @@ mod tests {
         );
         let parsed: Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["error"]["message"], "error: already prefixed");
+    }
+
+    #[test]
+    fn an_unreachable_engine_is_a_runtime_error() {
+        // "The engine is running but I cannot reach it" is not something
+        // the user can fix by retyping the command — it exits 1 (spec §8).
+        let err = AppError::EngineUnreachable {
+            reason: "the handshake with the engine failed".into(),
+        };
+        assert_eq!(exit_code_for(&err), 1);
+        assert_eq!(
+            CliOutcome::error(&err).kind.as_deref(),
+            Some("EngineUnreachable")
+        );
+    }
+
+    #[test]
+    fn an_engine_that_is_not_listening_is_a_runtime_error_too() {
+        // `EngineNotListening` is normally consumed inside
+        // `EngineLink::open_existing` — but if it ever leaks out of another
+        // path it must still exit 1, not 2.
+        let err = AppError::EngineNotListening {
+            path: "/run/engine.sock".into(),
+            reason: "Connection refused".into(),
+        };
+        assert_eq!(exit_code_for(&err), 1);
+        assert_eq!(
+            CliOutcome::error(&err).kind.as_deref(),
+            Some("EngineNotListening")
+        );
     }
 }

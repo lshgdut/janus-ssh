@@ -115,6 +115,20 @@ pub enum AppError {
     #[error("the engine is running but cannot be reached: {reason}")]
     EngineUnreachable { reason: String },
 
+    /// Nothing is listening on the engine's socket any more.
+    ///
+    /// The connection was **refused**, or the socket path does not exist:
+    /// the engine is gone. This is the *only* IPC failure that lets the
+    /// CLI delete the engine's registration file — every other failure
+    /// (a broken handshake, a socket we may not open) may describe an
+    /// engine that is still running.
+    ///
+    /// The mirror image of [`AppError::EngineUnreachable`]: "not listening"
+    /// means the engine is gone, "cannot be reached" means it may well be
+    /// alive.
+    #[error("the engine is not listening on {path}: {reason}")]
+    EngineNotListening { path: String, reason: String },
+
     // Validation
     #[error("Validation failed: {issues:?}")]
     Validation { issues: Vec<String> },

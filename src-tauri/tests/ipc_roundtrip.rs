@@ -448,3 +448,75 @@ fn generate_token_is_random_hex() {
     );
     assert_ne!(a, b, "two tokens must not collide");
 }
+
+/// 没人监听的 socket —— 引擎没了，客户端必须说"没人监听"而不是"IO 出错"。
+///
+/// 这个分类很重要：只有"没人监听"才允许 CLI 删掉引擎的登记文件。
+#[tokio::test]
+async fn a_socket_nobody_listens_on_is_reported_as_not_listening() {
+    // socket 文件还在，但上面没有 accept —— 引擎死了，登记文件还在。
+    // 用 `std` 的 listener：它被丢掉时**不会**删掉 socket 文件。
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    {
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    }
+    assert!(
+        socket.exists(),
+        "the socket file must still be there — the connection has to be *refused*, not missing"
+    );
+
+    let err = IpcClient::connect_unix(&socket, TEST_TOKEN)
+        .await
+        .unwrap_err();
+    match err {
+        AppError::EngineNotListening { path, .. } => {
+            assert!(path.ends_with("engine.sock"), "got: {path}");
+        }
+        other => panic!("expected EngineNotListening, got {other:?}"),
+    }
+}
+
+/// 根本不存在 socket 路径 —— 也是"没人监听"。
+#[tokio::test]
+async fn a_missing_socket_path_is_reported_as_not_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("never-existed.sock");
+
+    let err = IpcClient::connect_unix(&missing, TEST_TOKEN)
+        .await
+        .unwrap_err();
+    match err {
+        AppError::EngineNotListening { path, .. } => {
+            assert!(path.ends_with("never-existed.sock"), "got: {path}");
+        }
+        other => panic!("expected EngineNotListening, got {other:?}"),
+    }
+}
+
+/// 对端接受了连接，却在握手中途挂掉 —— 它一刻钟前还活着。
+///
+/// 这种失败**不能**被当成"引擎没了"：对端刚刚接受了我们的连接，说明它
+/// 还在。客户端必须把它留成握手阶段的 `AppError::Io`，CLI 才不会删掉一个
+/// 活引擎的登记文件、然后在它背后写盘。
+#[tokio::test]
+async fn a_peer_that_hangs_up_mid_handshake_is_not_a_dead_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let peer = tokio::spawn(async move {
+        // 接受连接，然后什么都不说就挂断。
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(stream);
+    });
+
+    let err = IpcClient::connect_unix(&socket, TEST_TOKEN)
+        .await
+        .unwrap_err();
+    peer.await.unwrap();
+
+    match err {
+        AppError::Io { .. } => {}
+        other => panic!("a broken handshake must stay an Io error, got {other:?}"),
+    }
+}

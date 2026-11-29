@@ -360,3 +360,141 @@ fn a_dead_engines_stale_registration_is_cleaned_up() {
     std::env::remove_var("JANUS_DATA_DIR");
     engine.stop();
 }
+
+/// 登记文件指向一个**根本不存在的** socket —— 这是唯一该删登记的路径。
+#[test]
+fn a_registration_pointing_at_a_missing_socket_is_cleaned_up() {
+    let _guard = env_guard();
+    let data_dir = tempfile::tempdir().unwrap();
+    let socket_dir = tempfile::tempdir().unwrap();
+    let missing = socket_dir.path().join("never-existed.sock");
+
+    let run_dir = data_dir.path().join("run");
+    write_registration(&run_dir, &missing);
+
+    std::env::set_var("JANUS_DATA_DIR", data_dir.path());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let link = rt.block_on(EngineLink::open_existing()).unwrap();
+    assert!(
+        link.is_none(),
+        "a socket that does not exist must not be reported as running"
+    );
+    assert!(
+        !run_dir.join("engine.json").exists(),
+        "the stale registration must be removed"
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// 对端接受了连接，却在握手中途挂掉 —— 它一刻钟前还活着。
+///
+/// 这是**不能**删登记的情况：注册文件指向一个还在（或者刚刚还在）的引擎，
+/// 删掉它会让别的客户端再也找不到这个引擎；CLI 要是接着离线写盘，引擎的
+/// 内存副本和磁盘就成了两个写者 —— 静默分叉。
+#[test]
+fn a_peer_that_dies_during_the_handshake_keeps_its_registration() {
+    let _guard = env_guard();
+    let data_dir = tempfile::tempdir().unwrap();
+    let socket_dir = tempfile::tempdir().unwrap();
+    let socket = socket_dir.path().join("engine.sock");
+    let _peer = DyingPeer::start(&socket);
+
+    let run_dir = data_dir.path().join("run");
+    write_registration(&run_dir, &socket);
+
+    std::env::set_var("JANUS_DATA_DIR", data_dir.path());
+
+    // --- 探测引擎：报错，不是"没有引擎" ---
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let err = rt.block_on(EngineLink::open_existing()).unwrap_err();
+    match &err {
+        AppError::EngineUnreachable { .. } => {}
+        other => panic!("expected EngineUnreachable, got {other:?}"),
+    }
+
+    // --- 登记文件必须还在 ---
+    assert!(
+        run_dir.join("engine.json").exists(),
+        "a peer that hung up mid-handshake is not proof that the engine is gone"
+    );
+
+    // --- CLI 拒绝写盘 ---
+    let outcome = run(vec![
+        "janus-ssh".to_string(),
+        "profile".to_string(),
+        "add".to_string(),
+        "--name".to_string(),
+        "half-open".to_string(),
+        "--host".to_string(),
+        "localhost".to_string(),
+    ]);
+    assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
+    assert_eq!(outcome.kind.as_deref(), Some("EngineUnreachable"));
+    assert!(
+        !data_dir.path().join("profiles.json").exists(),
+        "the CLI must not write the profiles behind the engine's back"
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// 写一份指向 `addr` 的登记文件 —— 引擎注册自己的方式。
+fn write_registration(run_dir: &std::path::Path, addr: &std::path::Path) {
+    std::fs::create_dir_all(run_dir).unwrap();
+    Endpoint {
+        version: ENDPOINT_VERSION,
+        pid: std::process::id(),
+        role: "daemon".into(),
+        transport: "unix".into(),
+        addr: addr.to_string_lossy().into_owned(),
+        token: "any-token".into(),
+        started_at: chrono::Utc::now(),
+    }
+    .write(run_dir)
+    .unwrap();
+}
+
+/// 一个"接了就挂"的对端：接受连接，然后立刻断开，什么都不说。
+///
+/// 它模拟的是"引擎在握手中途死掉"—— 对端刚刚接受了连接，所以它一刻钟前
+/// 还活着。**每一次**连接都这样：探测一次，CLI 再连一次。
+struct DyingPeer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DyingPeer {
+    fn start(socket: &std::path::Path) -> DyingPeer {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        // 非阻塞 + 轮询：这样线程可以在测试结束时干净地退出。
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        DyingPeer {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for DyingPeer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
