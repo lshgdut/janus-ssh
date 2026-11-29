@@ -1272,3 +1272,115 @@ async fn wait_for_engine(timeout: Duration) -> janus_ssh_lib::cli::engine_link::
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// The engine sweeps the registry it inherits.
+///
+/// An engine that died — a crash, a reboot — leaves its entries behind,
+/// and the process they name is gone. The next engine sweeps them: a
+/// stale entry would otherwise refuse every later start, for good.
+///
+/// **Only the dead one is swept.** A live process is never touched: the
+/// sweep removes garbage, it does not decide what is running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_sweeps_the_entries_of_an_engine_that_died() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+
+    // A pid that is certainly not running.
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id() as i32;
+    dead.wait().unwrap();
+
+    // A process that stays alive — the sweep must not touch it.
+    let mut alive = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let alive_pid = alive.id() as i32;
+
+    let registry = serde_json::json!([
+        {
+            "pid": dead_pid,
+            "exe_path": "/usr/bin/ssh",
+            "profile_id": Uuid::new_v4().to_string(),
+            "started_at": "2026-11-29T10:00:00Z",
+        },
+        {
+            "pid": alive_pid,
+            "exe_path": "/usr/bin/ssh",
+            "profile_id": Uuid::new_v4().to_string(),
+            "started_at": "2026-11-29T10:00:00Z",
+        },
+    ]);
+    std::fs::write(
+        dir.path().join("managed_pids.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+
+    let _engine = engine::bootstrap(dir.path()).await.unwrap();
+
+    let left = read_registry(dir.path());
+    assert_eq!(left.len(), 1, "only the dead entry was swept: {left:?}");
+    assert_eq!(
+        left[0]["pid"].as_i64(),
+        Some(alive_pid as i64),
+        "the live entry survives the sweep: {left:?}"
+    );
+
+    let _ = alive.kill();
+    let _ = alive.wait();
+}
+
+/// The engine shuts down even when a tunnel refuses to stop.
+///
+/// `engine_shutdown` stops the tunnels and then closes the accept loop.
+/// The stop's error used to be passed on — and the reply said "failed",
+/// so the accept loop stayed open and the daemon could not be shut down
+/// at all: the CLI waited out its two-second grace period and reported a
+/// failure for an engine that was never going to leave.
+///
+/// The shutdown does not depend on the stop: a tunnel that cannot be
+/// stopped must not keep the engine alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_shuts_down_even_when_a_tunnel_refuses_to_stop() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, _log) = fake_ssh(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+
+    let profile_id = write_profile(dir.path(), "demo", false);
+
+    // The same engine, with a process that never reports its exit.
+    let store = AtomicJsonStore::new(dir.path()).await.unwrap();
+    let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
+    let settings_dao: Arc<dyn SettingsDAO> = Arc::new(JsonSettingsDAO::new(store.clone()));
+    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
+    let engine = ServicesContainer::bootstrap(
+        profile_dao,
+        settings_dao,
+        managed_pid_dao,
+        Arc::new(SilentSshManager),
+    )
+    .await
+    .unwrap();
+
+    engine.tunnel_service.start(profile_id).await.unwrap();
+
+    let ctx = Arc::new(janus_ssh_lib::ipc::server::ServerContext {
+        engine: Arc::new(engine),
+        role: "daemon".into(),
+        started_at: chrono::Utc::now(),
+        token: "token".into(),
+        on_mutated: None,
+    });
+
+    // The tunnel refuses to stop — and the shutdown **succeeds** all the
+    // same: the daemon has to be able to go away.
+    let value = janus_ssh_lib::ipc::server::dispatch(
+        &ctx,
+        janus_ssh_lib::ipc::method::ENGINE_SHUTDOWN,
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(value.is_ok(), "the shutdown must not be refused: {value:?}");
+
+    std::env::remove_var("JANUS_SSH_BIN");
+}

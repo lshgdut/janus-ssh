@@ -279,6 +279,11 @@ fn a_live_ssh_process_blocks_a_second_start() {
     )
     .unwrap();
 
+    // The stub the CLI would start instead of a real daemon — the command
+    // must not even reach it.
+    let (stub, marker) = daemon_stub(dir.path());
+    std::env::set_var("JANUS_SSH_DAEMON_BIN", &stub);
+
     let start = run_argv(&["tunnel", "start", "demo"]);
     assert_eq!(start.exit_code, 1, "stdout: {}", start.stdout);
     assert_eq!(start.kind.as_deref(), Some("ProfileAlreadyRunning"));
@@ -290,29 +295,32 @@ fn a_live_ssh_process_blocks_a_second_start() {
         start.stderr
     );
     // The daemon must not even have been started.
+    assert!(
+        !marker.exists(),
+        "the command was refused before the engine was reached"
+    );
     assert_no_engine(dir.path());
 
     let _ = dummy.kill();
     let _ = dummy.wait();
+    std::env::remove_var("JANUS_SSH_DAEMON_BIN");
     std::env::remove_var("JANUS_DATA_DIR");
 }
 
-/// Without an engine the **PID registry** is the authority.
+/// A **stale** registry entry must not block a start — for good.
 ///
-/// The registry is what the last engine left behind, and the engine clears
-/// an entry when the ssh process goes away. The offline view has exactly
-/// one source of truth, so the CLI does not second-guess it by asking the
-/// kernel whether the recorded pid is still alive: a pid that has been
-/// recycled belongs to somebody else's process by then, and
-/// `kill(pid, 0)` would say "alive" for it — a start refused for a
-/// process that is not ours, and refused for good.
+/// An engine that died (a crash, a reboot) leaves its entries behind.
+/// The process they name is gone, but offline the registry is the only
+/// authority — and nothing would ever clear it: every later
+/// `tunnel start` would answer "already running (pid N)" for a process
+/// that died days ago.
 ///
-/// So a stale entry blocks the start as well. That is the price of one
-/// definition of "is it running": the registry says yes, and the CLI
-/// believes it.
+/// The sweep is what clears it: the engine's own routine removes the
+/// entries whose process is **gone** — it can never call a dead pid
+/// "running" — and it runs before the registry is consulted.
 #[cfg(unix)]
 #[test]
-fn a_registry_entry_blocks_a_start_when_there_is_no_engine() {
+fn a_stale_registry_entry_does_not_block_a_start() {
     let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("JANUS_DATA_DIR", dir.path());
@@ -348,30 +356,168 @@ fn a_registry_entry_blocks_a_start_when_there_is_no_engine() {
     )
     .unwrap();
 
-    // The stub the CLI would start instead of a real daemon — the command
-    // must not even reach it.
+    // The stub the CLI would start instead of a real daemon.
     let (stub, marker) = daemon_stub(dir.path());
     std::env::set_var("JANUS_SSH_DAEMON_BIN", &stub);
 
     let start = run_argv(&["tunnel", "start", "demo"]);
 
-    assert_eq!(start.exit_code, 1, "stderr: {}", start.stderr);
-    assert_eq!(start.kind.as_deref(), Some("ProfileAlreadyRunning"));
-    assert!(
-        start
-            .stderr
-            .contains(&format!("is already running (pid {pid})")),
-        "stderr: {}",
+    // The start was **not** refused for a process that is gone.
+    assert_ne!(
+        start.kind.as_deref(),
+        Some("ProfileAlreadyRunning"),
+        "the stale entry blocked the start: {}",
         start.stderr
     );
+    // The engine was reached — the stub was started.
     assert!(
-        !marker.exists(),
-        "the command was refused before the engine was reached"
+        marker.exists(),
+        "the stale entry did not block the start: {}",
+        start.stderr
     );
-    assert_no_engine(dir.path());
+    // And the stale entry is gone from the registry.
+    let swept = std::fs::read_to_string(dir.path().join("managed_pids.json")).unwrap();
+    assert!(
+        !swept.contains(&pid.to_string()),
+        "the stale entry was swept: {swept}"
+    );
 
     std::env::remove_var("JANUS_SSH_DAEMON_BIN");
     std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// The engine **skipped** the start — the CLI must not say "started".
+///
+/// `TunnelService::start` skips a disabled profile silently, and the
+/// engine answers `null`. The CLI checks `behavior.enabled` itself, but
+/// that check reads the profile the CLI can see: offline the engine reads
+/// it again, seconds later, and the profile may be disabled in between.
+/// The engine's answer is the guarantee, so a `null` has to be an error —
+/// "started" for a tunnel that was never started is a lie a script would
+/// believe (spec §7.2).
+#[cfg(unix)]
+#[test]
+fn a_start_the_engine_skipped_is_not_reported_as_started() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let engine = support::FakeEngine::start();
+    std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
+
+    let start = run_argv(&["tunnel", "start", "demo"]);
+
+    assert_eq!(start.exit_code, 1, "stdout: {}", start.stdout);
+    assert_eq!(start.kind.as_deref(), Some("ProfileDisabled"));
+    assert!(
+        !start.stdout.contains("started"),
+        "the CLI must not claim a start: {}",
+        start.stdout
+    );
+    assert!(
+        start.stderr.contains("is disabled"),
+        "stderr: {}",
+        start.stderr
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+    engine.stop();
+}
+
+/// The daemon that **lost the race** is not a failed start.
+///
+/// Two `tunnel start`s at the same time: the loser's daemon dies on the
+/// engine lock, while the winner's daemon is registering itself. The
+/// loser used to report "the daemon exited immediately" — for an engine
+/// that was about to be there.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_lost_the_race_is_not_a_failed_start() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+
+    // The daemon the CLI starts: it dies at once, the way the loser's does.
+    // The marker it leaves behind is what the engine waits for.
+    let stub_dir = tempfile::tempdir().unwrap();
+    let (stub, marker) = daemon_stub(stub_dir.path());
+
+    // The engine that is coming up. It registers itself a moment **after**
+    // the daemon that lost the race died — the window the CLI's re-probe
+    // covers.
+    let engine = support::FakeEngine::start_when(marker.clone(), Duration::from_millis(200));
+    let data_dir = engine.data_dir.path().to_path_buf();
+    std::env::set_var("JANUS_DATA_DIR", &data_dir);
+
+    // The profile the CLI resolves — offline, from the file.
+    write_profile_file(&data_dir, "demo");
+
+    std::env::set_var("JANUS_SSH_DAEMON_BIN", &stub);
+
+    let start = run_argv(&["tunnel", "start", "demo"]);
+
+    assert_ne!(
+        start.kind.as_deref(),
+        Some("EngineSpawnFailed"),
+        "the daemon race must not be a failure: {}",
+        start.stderr
+    );
+    // The engine was reached — the start went through it.
+    assert!(engine.calls() >= 1, "the engine was not reached");
+
+    std::env::remove_var("JANUS_SSH_DAEMON_BIN");
+    std::env::remove_var("JANUS_DATA_DIR");
+    engine.stop();
+}
+
+/// `daemon stop` refuses the GUI **at once**.
+///
+/// The GUI owns the engine the user is working in — stopping it would
+/// take their tunnels down with it (spec §4.2). The refusal used to come
+/// *after* the grace period: the CLI asked the GUI to shut down, the GUI
+/// said no, and only then did the CLI notice. Two seconds for an answer
+/// that was already known.
+#[cfg(unix)]
+#[test]
+fn daemon_stop_refuses_the_gui_at_once() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let engine = support::Engine::start();
+    std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
+    // The engine that is running is the GUI, not a daemon.
+    engine.rewrite_endpoint(|endpoint| endpoint.role = "gui".into());
+
+    let started = std::time::Instant::now();
+    let stop = run_argv(&["daemon", "stop"]);
+    let elapsed = started.elapsed();
+
+    assert_eq!(stop.exit_code, 1, "stderr: {}", stop.stderr);
+    assert_eq!(stop.kind.as_deref(), Some("EngineIsGui"));
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the answer took {elapsed:?} — it must not wait out the grace period"
+    );
+    assert!(
+        stop.stderr.contains("refusing to stop it"),
+        "stderr: {}",
+        stop.stderr
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+    engine.stop();
+}
+
+/// Write a profile file — as the CLI reads it when no engine is running.
+fn write_profile_file(dir: &Path, name: &str) {
+    let profile = serde_json::json!({
+        "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+        "name": name,
+        "ssh_host_alias": "localhost",
+        "forwards": [],
+        "behavior": { "enabled": true, "auto_reconnect": false, "auto_start": false },
+        "created_at": "2026-11-30T00:00:00Z",
+        "updated_at": "2026-11-30T00:00:00Z",
+    });
+    let envelope = serde_json::json!({ "version": 1, "profiles": [profile] });
+    std::fs::write(
+        dir.join("profiles.json"),
+        serde_json::to_string_pretty(&envelope).unwrap(),
+    )
+    .unwrap();
 }
 
 /// A stub daemon: it writes a marker file and exits.

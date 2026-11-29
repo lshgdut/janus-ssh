@@ -7,7 +7,7 @@
 //! not leave a background process behind (spec §4.3, §7.2).
 
 use crate::cli::command::TunnelCommand;
-use crate::cli::engine_link::{ensure_engine, EngineLink};
+use crate::cli::engine_link::{acquire_write_lock, ensure_engine, EngineLink};
 use crate::cli::output::{json_line, render_table};
 use crate::cli::resolve::find_profile;
 use crate::cli::{block_on, decode, load_managed_pids, load_profiles, tunnel_is_running, CliOutcome};
@@ -15,6 +15,7 @@ use crate::domain::{ManagedPID, Profile, Tunnel, TunnelState};
 use crate::error::AppError;
 use crate::ipc::method as methods;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -46,8 +47,18 @@ async fn start(target: &str, json: bool) -> CliOutcome {
         Err(e) => return CliOutcome::error(&e),
     };
 
-    // `TunnelService::start` skips a disabled profile *silently*, so the CLI
-    // has to check it itself — otherwise "started" would be a lie.
+    // `TunnelService::start` skips a disabled profile *silently*, so the
+    // CLI has to check it itself — otherwise "started" would be a lie.
+    //
+    // **This check is a courtesy; the engine's answer is the
+    // guarantee.** The two read the same thing from two different
+    // places: this one reads the profile the CLI can see, the engine
+    // reads its own copy when it starts the tunnel. Offline the two
+    // reads are **seconds** apart — the CLI reads `profiles.json`, then
+    // starts a daemon that reads it again — so the profile may be
+    // disabled in between. The early check gives the friendly answer
+    // without waiting for a daemon; the engine's answer below is what
+    // makes the claim true (spec §7.2).
     if !profile.behavior.enabled {
         return CliOutcome::error(&AppError::ProfileDisabled {
             name: profile.name.clone(),
@@ -93,21 +104,47 @@ async fn start(target: &str, json: bool) -> CliOutcome {
     // writes down what happened; the CLI waits for that verdict and
     // reports it, instead of claiming a start that did not happen
     // (spec §8).
-    let started: Option<Tunnel> = serde_json::from_value::<Option<Tunnel>>(value.clone()).ok().flatten();
-    if let Err(e) = confirm_started(&mut link, &profile, started.as_ref()).await {
+    //
+    // **The answer is decoded with its errors.** A `null` is the engine
+    // saying "I skipped this start" — a tunnel that was never started
+    // must not be reported as started. A malformed answer is a *decode*
+    // error: it is a different thing, and it is not folded into the
+    // skip.
+    let started = match decode_started(&value, &profile.name) {
+        Ok(tunnel) => tunnel,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    if let Err(e) = confirm_started(&mut link, &profile, &started).await {
         return CliOutcome::error(&e);
     }
 
     if json {
         return CliOutcome::ok(json_line(&value));
     }
-    // `start_tunnel` answers `null` for a profile the engine skipped.
-    match started {
-        Some(tunnel) => match tunnel.pid {
-            Some(pid) => CliOutcome::ok(format!("started {} (pid {pid})\n", profile.name)),
-            None => CliOutcome::ok(format!("started {}\n", profile.name)),
-        },
+    match started.pid {
+        Some(pid) => CliOutcome::ok(format!("started {} (pid {pid})\n", profile.name)),
         None => CliOutcome::ok(format!("started {}\n", profile.name)),
+    }
+}
+
+/// What the engine's answer to `start_tunnel` means.
+///
+/// The engine answers `null` when it **skipped** the start — a disabled
+/// profile, which `TunnelService::start` skips silently. Reporting
+/// "started" for a tunnel that was never started is a lie a script
+/// would believe (spec §7.2), so `null` is an error.
+///
+/// **A malformed answer is a different thing entirely.** It is a
+/// decode error, and it is *not* folded into "the engine skipped the
+/// start": the two say different things, and a caller has to be able
+/// to tell them apart.
+fn decode_started(value: &Value, name: &str) -> Result<Tunnel, AppError> {
+    match decode(value.clone())? {
+        Some(tunnel) => Ok(tunnel),
+        None => Err(AppError::ProfileDisabled {
+            name: name.to_string(),
+        }),
     }
 }
 
@@ -132,18 +169,16 @@ async fn start(target: &str, json: bool) -> CliOutcome {
 async fn confirm_started(
     link: &mut EngineLink,
     profile: &Profile,
-    first: Option<&Tunnel>,
+    first: &Tunnel,
 ) -> Result<(), AppError> {
     // The tunnel the engine answered with is the first sample — it is
     // already the verdict when the process died before the answer was
     // built.
-    if let Some(tunnel) = first {
-        if let Some(reason) = start_failure(tunnel) {
-            return Err(AppError::TunnelStartFailed {
-                name: profile.name.clone(),
-                reason,
-            });
-        }
+    if let Some(reason) = start_failure(first) {
+        return Err(AppError::TunnelStartFailed {
+            name: profile.name.clone(),
+            reason,
+        });
     }
 
     let deadline = std::time::Instant::now() + START_SETTLE_TIMEOUT;
@@ -355,6 +390,11 @@ async fn list_tunnels(link: &mut EngineLink) -> Result<Vec<Tunnel>, AppError> {
 /// refused for good. A second definition of "is it running" — one that
 /// says "running" for a process we do not own — is worse than the stale
 /// pid it would be meant to catch.
+///
+/// **What the registry does get is swept** — see [`sweep_registry`]. The
+/// sweep only removes entries whose process is *gone*: it can never call a
+/// dead pid "running", and without it a stale entry would block a start
+/// for good.
 async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
     match EngineLink::open_existing().await? {
         Some(mut link) => {
@@ -365,6 +405,11 @@ async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
                 .and_then(|t| t.pid))
         }
         None => {
+            // The registry may carry the entries of an engine that died
+            // — a crash, a reboot. Sweep them before it is consulted:
+            // an entry whose process is gone must not block a start for
+            // good (there would be no way to clear it).
+            sweep_registry().await?;
             let entries = load_managed_pids().await?;
             Ok(entries
                 .into_iter()
@@ -372,6 +417,46 @@ async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
                 .map(|e| e.pid))
         }
     }
+}
+
+/// Sweep the PID registry of the entries whose process is gone.
+///
+/// **The engine's own routine** — the same `sweep_orphans` the engine
+/// runs when it starts. An engine that died (a crash, a reboot) leaves
+/// its entries behind, and offline the registry is the only authority:
+/// an entry for a process that is gone would refuse every start, for
+/// good, with no way out.
+///
+/// The registry is only written when **no engine is running**: the
+/// engine lock is taken for the sweep, so this can never write behind
+/// an engine that owns the file (spec §4.2). When the lock cannot be
+/// taken, somebody else owns the file — and the engine sweeps the
+/// registry itself when it starts.
+async fn sweep_registry() -> Result<(), AppError> {
+    let _lock = match acquire_write_lock(SWEEP_LOCK_TIMEOUT).await {
+        Ok(lock) => lock,
+        // Somebody else owns the file. An engine sweeps the registry
+        // when it starts; another CLI is busy with it for a moment.
+        Err(_) => return Ok(()),
+    };
+
+    let dir = crate::app_paths::app_data_dir();
+    let store = crate::persistence::atomic_json_store::AtomicJsonStore::new(&dir).await?;
+    let service = crate::services::managed_pid_service::ManagedPIDService::new(Arc::new(
+        crate::persistence::managed_pid_dao::JsonManagedPIDDAO::new(store),
+    ));
+    match service.sweep_orphans().await {
+        Ok(swept) => {
+            tracing::debug!(swept, "the pid registry was swept");
+        }
+        Err(e) => {
+            // The sweep is a clean-up, not a step the command cannot do
+            // without: the registry stays the authority, and the command
+            // goes on.
+            tracing::warn!(error = %e, "the pid registry could not be swept");
+        }
+    }
+    Ok(())
 }
 
 /// The tunnels as a table.
@@ -433,6 +518,14 @@ const START_SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 ///
 /// Short enough that a failure that is already known is reported at once.
 const START_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long to wait for the engine lock before sweeping the PID
+/// registry without it.
+///
+/// The lock is free unless an engine is running — and an engine owns the
+/// registry, so it sweeps it itself. The wait is short: the sweep is a
+/// clean-up, and a command must not hang on it.
+const SWEEP_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
@@ -496,6 +589,35 @@ mod tests {
         // retry is on its way.
         let reconnecting = tunnel_in(TunnelState::Reconnecting);
         assert_eq!(start_failure(&reconnecting), None, "{reconnecting:?}");
+    }
+
+    #[test]
+    fn a_skipped_start_is_not_a_started_tunnel() {
+        // The engine answers `null` when it skipped the start — a
+        // disabled profile. "started" for a tunnel that was never
+        // started is a lie (spec §7.2).
+        let err = decode_started(&Value::Null, "demo").expect_err("a skipped start");
+        match err {
+            AppError::ProfileDisabled { name } => assert_eq!(name, "demo"),
+            other => panic!("expected \"disabled\", got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_answer_is_not_a_skipped_start() {
+        // A broken answer is a **decode error** — a different thing, and
+        // it is not folded into "the engine skipped the start".
+        let err = decode_started(&serde_json::json!({ "nope": 1 }), "demo")
+            .expect_err("a broken answer");
+        assert_eq!(err.kind(), "Decode", "got: {err:?}");
+    }
+
+    #[test]
+    fn a_started_tunnel_is_decoded() {
+        let tunnel = tunnel_in(TunnelState::Running);
+        let value = serde_json::to_value(&tunnel).unwrap();
+        let decoded = decode_started(&value, "demo").expect("a started tunnel");
+        assert_eq!(decoded.state, TunnelState::Running);
     }
 
     fn tunnel_in(state: TunnelState) -> Tunnel {

@@ -328,6 +328,18 @@ async fn spawn_daemon() -> Result<EngineLink, AppError> {
         if let Some(status) = child.try_wait().map_err(|e| AppError::EngineSpawnFailed {
             reason: e.to_string(),
         })? {
+            // **A dead daemon is not necessarily a failed start.** Two
+            // `tunnel start`s racing: the loser's daemon dies on the
+            // engine lock, while the winner's daemon is registering
+            // itself right now. The engine *is* coming up — so look for
+            // it once more before calling the start a failure.
+            match wait_for_engine(DAEMON_RACE_TIMEOUT).await {
+                Ok(Some(link)) => return Ok(link),
+                // The engine is there but turned us away — a better
+                // answer than "the daemon exited".
+                Err(e) => return Err(e),
+                Ok(None) => {}
+            }
             return Err(AppError::EngineSpawnFailed {
                 reason: format!("the daemon exited immediately ({status})"),
             });
@@ -336,6 +348,29 @@ async fn spawn_daemon() -> Result<EngineLink, AppError> {
             return Err(AppError::EngineSpawnFailed {
                 reason: format!("timeout after {}s", DAEMON_START_TIMEOUT.as_secs()),
             });
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+/// Wait for an engine to show up — the answer to "our daemon died, but
+/// is somebody else's coming up?".
+///
+/// `Ok(None)` when no engine appeared within the timeout; an **error**
+/// when there is one but it cannot be reached — the caller has to tell
+/// that apart from "there is no engine".
+#[cfg(unix)]
+async fn wait_for_engine(timeout: Duration) -> Result<Option<EngineLink>, AppError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match EngineLink::open_existing().await {
+            Ok(Some(link)) => return Ok(Some(link)),
+            // Not up yet — keep waiting.
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
         }
         tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
     }
@@ -399,6 +434,15 @@ fn log_output() -> std::process::Stdio {
 /// How long to wait for a freshly started daemon to register itself.
 #[cfg(unix)]
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to look for an engine after the daemon we started died.
+///
+/// **The race:** two `tunnel start`s at the same time. The loser starts
+/// a daemon that dies on the engine lock, while the winner's daemon is
+/// registering itself. The engine is coming up either way — a second
+/// of looking is enough to tell the two apart.
+#[cfg(unix)]
+const DAEMON_RACE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How often to look for the daemon's endpoint file while waiting.
 #[cfg(unix)]
