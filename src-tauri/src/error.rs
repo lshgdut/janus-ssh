@@ -195,6 +195,26 @@ pub enum AppError {
     #[error("failed to start engine daemon ({reason})")]
     EngineSpawnFailed { reason: String },
 
+    /// The running engine is the **GUI**, not the daemon.
+    ///
+    /// The CLI refuses to stop it: the GUI owns the engine the user is
+    /// working in, and stopping it would take their tunnels down with it
+    /// (spec §4.2).
+    ///
+    /// Its own variant, not an I/O error: nothing failed to be read or
+    /// written, and a made-up path in the message would send the user
+    /// looking for a file that does not exist.
+    #[error("the running engine is the GUI, not a daemon — refusing to stop it")]
+    EngineIsGui,
+
+    /// The engine did not go away after it was asked to shut down.
+    ///
+    /// The request was delivered and the engine did not leave. Its own
+    /// variant — no file was read or written, so an I/O error would
+    /// invent a failure that did not happen.
+    #[error("the engine did not shut down")]
+    EngineShutdownFailed,
+
     // Validation
     #[error("Validation failed: {issues:?}")]
     Validation { issues: Vec<String> },

@@ -7,6 +7,7 @@ use crate::services::services_container::ServicesContainer;
 use crate::ssh::ssh_process_manager::{SshProcessManager, SshProcessManaging};
 use std::path::Path;
 use std::sync::Arc;
+use tracing::warn;
 
 /// Build the engine — DAOs, services and the shared SSH process manager.
 ///
@@ -22,5 +23,24 @@ pub async fn bootstrap(app_data_dir: &Path) -> Result<ServicesContainer, AppErro
 
     let ssh_manager: Arc<dyn SshProcessManaging> = Arc::new(SshProcessManager::new());
 
-    ServicesContainer::bootstrap(profile_dao, settings_dao, managed_pid_dao, ssh_manager).await
+    let services =
+        ServicesContainer::bootstrap(profile_dao, settings_dao, managed_pid_dao, ssh_manager).await?;
+
+    // **The registry is swept when the engine starts.** It may carry the
+    // entries of an engine that died — a crash, a reboot — and the
+    // process those entries name is gone. Sweeping them here is what
+    // keeps a stale entry from refusing every later start: offline the
+    // registry is the only authority, and nothing else would ever clear
+    // it.
+    //
+    // The sweep only removes entries whose process is **not** alive: it
+    // can never call a dead pid "running", and a live process is never
+    // touched.
+    if let Err(e) = services.managed_pid_service.sweep_orphans().await {
+        // A sweep that failed is not a reason to refuse to start: the
+        // registry is still readable, and the engine still works.
+        warn!(error = %e, "the pid registry could not be swept");
+    }
+
+    Ok(services)
 }

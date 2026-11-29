@@ -349,9 +349,16 @@ pub async fn dispatch(
                     )],
                 });
             }
-            // Stop the tunnels this engine owns before it goes away. The
-            // accept loop stops right after the reply is written.
-            let _ = api::stop_all_tunnels(svc).await?;
+            // Stop the tunnels this engine owns before it goes away.
+            //
+            // **The shutdown does not depend on it.** A tunnel that
+            // refuses to stop must not keep the engine alive: the daemon
+            // could not be shut down at all, and the CLI would report a
+            // failure for an engine that is on its way out. The reason is
+            // logged — the cleanup on the way out says the same thing.
+            if let Err(e) = api::stop_all_tunnels(svc).await {
+                tracing::warn!(error = %e, "some tunnels did not stop before the shutdown");
+            }
             Value::Null
         }
         other => return Err(AppError::UnknownMethod { method: other.to_string() }),

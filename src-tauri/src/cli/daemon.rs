@@ -80,6 +80,18 @@ async fn stop() -> CliOutcome {
         Err(e) => return CliOutcome::error(&e),
     };
 
+    // Only a **daemon** may be stopped. The GUI owns the engine the user
+    // is working in, and killing it would take their tunnels down with it
+    // (spec §4.2).
+    //
+    // **The check comes first.** The GUI refuses the shutdown request
+    // anyway — so asking it to shut down and then waiting out the grace
+    // period to find that out would make the answer two seconds late for
+    // an answer we already have.
+    if link.endpoint.role != role::DAEMON {
+        return CliOutcome::error(&AppError::EngineIsGui);
+    }
+
     // `engine_shutdown` stops the engine's tunnels and closes its accept
     // loop. The daemon then removes its own registration and its socket
     // and exits by itself — we do **not** kill it: the cleanup it does on
@@ -98,24 +110,16 @@ async fn stop() -> CliOutcome {
     // one.
     match EngineLink::open_existing().await {
         Ok(Some(fresh)) => {
-            // Only a **daemon** may be terminated. The GUI owns the engine
-            // the user is working in, and killing it would take their
-            // tunnels down with it (spec §4.2).
+            // The role cannot have changed — but the engine we are about
+            // to signal must be a daemon, and the check is what says so.
             if fresh.endpoint.role != role::DAEMON {
-                return CliOutcome::error(&AppError::Io {
-                    path: "<daemon>".into(),
-                    reason: "the running engine is the GUI, not a daemon — refusing to stop it"
-                        .into(),
-                });
+                return CliOutcome::error(&AppError::EngineIsGui);
             }
             terminate(fresh.endpoint.pid);
             if wait_for_exit(SHUTDOWN_GRACE).await {
                 return CliOutcome::ok("engine stopped\n".to_string());
             }
-            CliOutcome::error(&AppError::Io {
-                path: "<daemon>".into(),
-                reason: "the engine did not shut down".into(),
-            })
+            CliOutcome::error(&AppError::EngineShutdownFailed)
         }
         // It is gone after all — or beyond our reach. Either way there is
         // nothing left to signal.
