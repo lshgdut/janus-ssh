@@ -43,6 +43,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+# 引擎所有权锁（ipc/lock.rs）：Unix `flock` / Windows `LockFileEx` 的跨平台封装。
+# 锁随进程退出自动释放，所以没有"陈旧锁"要清理。
+fs2 = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

@@ -65,6 +65,10 @@ pub enum AppError {
     #[error("Resource locked: {resource}")]
     LockUnavailable { resource: String },
 
+    // IPC
+    #[error("unknown IPC method: {method}")]
+    UnknownMethod { method: String },
+
     // Validation
     #[error("Validation failed: {issues:?}")]
     Validation { issues: Vec<String> },
