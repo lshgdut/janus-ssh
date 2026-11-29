@@ -181,3 +181,36 @@ impl AtomicJsonStore {
             .clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cloned_store_shares_the_lock_map() {
+        // 三个 DAO 是从一个 store 克隆出来的。锁表必须是**同一张**
+        // （`Arc<Mutex<HashMap<…>>>`），否则"同一路径的并发写仍然串行化"
+        // 这条不变式就破了 —— 克隆会各自拿到一把不同的锁。
+        let dir = tempfile::tempdir().unwrap();
+        let store = AtomicJsonStore::new(dir.path()).await.unwrap();
+        let clone = store.clone();
+
+        assert!(
+            Arc::ptr_eq(&store.locks, &clone.locks),
+            "a cloned store must share the per-path lock map"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloned_store_writes_to_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AtomicJsonStore::new(dir.path()).await.unwrap();
+        let clone = store.clone();
+
+        store.write("shared.json", &serde_json::json!({ "n": 1 })).await.unwrap();
+        clone.write("shared.json", &serde_json::json!({ "n": 2 })).await.unwrap();
+
+        let value: serde_json::Value = clone.read("shared.json").await.unwrap();
+        assert_eq!(value["n"], 2, "clone must write to the same file");
+    }
+}

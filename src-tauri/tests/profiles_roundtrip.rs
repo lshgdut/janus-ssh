@@ -1,10 +1,11 @@
 //! `profiles.json` 的信封往返测试。
 //!
-//! 锁住三件事：
+//! 锁住四件事：
 //! 1. 写出来的文件是 `{"version": 1, "updated_at": ..., "profiles": [...]}`，
 //!    载荷在具名的 `profiles` 键下（不是被 flatten 到顶层）。
 //! 2. `version` 是数字（不是字符串 "V1"）。
 //! 3. 缺少 `updated_at` 的手写文件也能读出来。
+//! 4. 比当前更旧/更新的 `version` 会被明确拒绝，而不是被误读。
 
 use janus_ssh_lib::domain::{Behavior, Profile};
 use janus_ssh_lib::persistence::atomic_json_store::AtomicJsonStore;
@@ -96,38 +97,16 @@ async fn newer_schema_version_is_rejected() {
 }
 
 #[tokio::test]
-async fn cloned_store_shares_the_lock_map() {
-    // Task 1 给 `AtomicJsonStore` 加了 `Clone`（为了三个 DAO 共用一个 store）。
-    // 克隆必须**共享**同一张 per-path 锁表 —— 否则"同一路径的并发写仍然串行化"
-    // 这条不变式就破了。锁表是 `Arc<Mutex<HashMap<…>>>`，克隆共享它。
-    //
-    // 验证方式：两个 clone 各写一次同一个相对路径，第二次写必须看到第一次的结果
-    // （说明它们落在同一个文件、同一把锁上），而不是互相覆盖。
+async fn older_schema_version_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
+    let body = serde_json::json!({ "version": 0, "profiles": [] });
+    tokio::fs::write(dir.path().join("profiles.json"), body.to_string()).await.unwrap();
+
     let store = AtomicJsonStore::new(dir.path()).await.unwrap();
-    let clone = store.clone();
-
-    store.write("shared.json", &serde_json::json!({ "n": 1 })).await.unwrap();
-    clone.write("shared.json", &serde_json::json!({ "n": 2 })).await.unwrap();
-
-    let value: serde_json::Value = clone.read("shared.json").await.unwrap();
-    assert_eq!(value["n"], 2, "clone must write to the same file");
-
-    // 并发写：两个 clone 同时写同一个路径，结果必须是其中一个的完整值，
-    // 而不是被撕裂的 JSON（撕裂 = 没有共享锁）。
-    let a = store.clone();
-    let b = store.clone();
-    // Bind the payloads to locals first: `tokio::join!` stores the futures in a
-    // tuple inside the macro expansion, so a `json!` temporary borrowed by a
-    // future would be dropped before the future is polled (E0716).
-    let va = serde_json::json!({ "who": "a" });
-    let vb = serde_json::json!({ "who": "b" });
-    let (ra, rb) = tokio::join!(a.write("race.json", &va), b.write("race.json", &vb));
-    ra.unwrap();
-    rb.unwrap();
-    let raced: serde_json::Value = store.read("race.json").await.unwrap();
+    let dao = JsonProfileDAO::new(store);
+    let err = dao.load_all().await.unwrap_err();
     assert!(
-        raced["who"] == "a" || raced["who"] == "b",
-        "concurrent write tore the file: {raced}"
+        matches!(err, janus_ssh_lib::error::AppError::SchemaVersionTooOld { found: 0, supported: 1 }),
+        "unexpected error: {err:?}"
     );
 }

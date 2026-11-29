@@ -17,7 +17,9 @@ path = "src/main.rs"
 required-features = ["gui"]
 
 [build-dependencies]
-tauri-build = { version = "2.0", features = [] }
+# `optional = true` 让 cargo 的 unused_dependencies lint 在 headless 构建里
+# 不再抱怨 —— 它只在 `gui` feature 下被 build.rs 引用。
+tauri-build = { version = "2.0", features = [], optional = true }
 
 [dependencies]
 tauri = { version = "2.1", features = ["tray-icon", "macos-private-api"], optional = true }
@@ -33,7 +35,8 @@ thiserror = "1"
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 同上：只在 `gui` feature 下被 lib.rs 引用。
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
@@ -56,6 +59,8 @@ gui = [
   "dep:tauri-plugin-process",
   "dep:tauri-plugin-shell",
   "dep:tauri-plugin-store",
+  "dep:tauri-build",
+  "dep:tracing-subscriber",
 ]
 custom-protocol = ["gui", "tauri/custom-protocol"]
 

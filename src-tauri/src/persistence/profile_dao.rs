@@ -36,12 +36,21 @@ impl ProfileDAO for JsonProfileDAO {
 
         let current = SchemaVersion::CURRENT.as_i32();
         match SchemaVersion::from_i32(envelope.version) {
-            Some(_) => Ok(envelope.profiles),
-            None if envelope.version < current => Err(AppError::SchemaVersionTooOld {
+            // A known version, and the one we expect.
+            Some(v) if v == SchemaVersion::CURRENT => Ok(envelope.profiles),
+            // A known but older version — the migration chain would run here.
+            // No migration exists yet, so refuse rather than misread the file.
+            Some(_) => Err(AppError::SchemaVersionTooOld {
                 found: envelope.version,
                 supported: current,
             }),
-            None => Err(AppError::SchemaVersionTooNew {
+            // Unknown version above CURRENT → written by a newer app.
+            None if envelope.version > current => Err(AppError::SchemaVersionTooNew {
+                found: envelope.version,
+                supported: current,
+            }),
+            // Unknown version below CURRENT → we cannot know what it means.
+            None => Err(AppError::SchemaVersionTooOld {
                 found: envelope.version,
                 supported: current,
             }),
