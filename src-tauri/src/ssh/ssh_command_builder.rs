@@ -1,5 +1,16 @@
 use crate::domain::Profile;
 
+/// The environment variable that overrides the ssh executable.
+///
+/// The default is the system ssh. The override has two uses: a test can
+/// point it at a fake ssh that never connects, and a user whose ssh lives
+/// somewhere else (`/opt/homebrew/bin/ssh`, a mitmproxy wrapper) can point
+/// it there.
+pub const SSH_BIN_ENV: &str = "JANUS_SSH_BIN";
+
+/// The ssh executable used when [`SSH_BIN_ENV`] is not set.
+pub const DEFAULT_SSH_BIN: &str = "/usr/bin/ssh";
+
 /// Mirrors `SSHCommandBuilder` from the Swift engine.
 /// Builds the argv + env for `/usr/bin/ssh -N -T -L ...` invocations.
 #[derive(Debug, Clone)]
@@ -8,6 +19,17 @@ pub struct SshCommand {
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
     pub working_directory: String,
+}
+
+/// The ssh executable to run.
+///
+/// [`SSH_BIN_ENV`] wins when it is set to something; the system ssh is the
+/// default.
+pub fn ssh_executable() -> String {
+    match std::env::var(SSH_BIN_ENV) {
+        Ok(path) if !path.trim().is_empty() => path,
+        _ => DEFAULT_SSH_BIN.to_string(),
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -40,7 +62,7 @@ impl SshCommandBuilder {
         args.push(profile.ssh_host_alias.clone());
 
         Ok(SshCommand {
-            executable: "/usr/bin/ssh".to_string(),
+            executable: ssh_executable(),
             arguments: args,
             environment: vec![
                 ("SSH_AUTH_SOCK".to_string(), std::env::var("SSH_AUTH_SOCK").unwrap_or_default()),
