@@ -161,18 +161,19 @@ async fn stop_all(json: bool) -> CliOutcome {
         Err(e) => return CliOutcome::error(&e),
     };
 
-    // How many tunnels are running — the JSON payload says how many were
-    // stopped.
-    let count = match list_tunnels(&mut link).await {
-        Ok(tunnels) => tunnels.iter().filter(|t| tunnel_is_running(t)).count(),
-        Err(e) => return CliOutcome::error(&e),
-    };
-
+    // **The engine reports the count**: it knows which tunnels it
+    // stopped. A count taken here, before the call, would be a count of
+    // the tunnels that happened to be running a moment ago — and a
+    // tunnel that was waiting for its retry would be missing from it,
+    // even though it is exactly the tunnel the stop cancels.
     match link
         .call(methods::STOP_ALL_TUNNELS, serde_json::json!({}))
         .await
     {
-        Ok(_) => stopped_all(count, json),
+        Ok(value) => {
+            let count = value.as_u64().unwrap_or(0) as usize;
+            stopped_all(count, json)
+        }
         Err(e) => CliOutcome::error(&e),
     }
 }

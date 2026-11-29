@@ -351,7 +351,7 @@ pub async fn dispatch(
             }
             // Stop the tunnels this engine owns before it goes away. The
             // accept loop stops right after the reply is written.
-            api::stop_all_tunnels(svc).await?;
+            let _ = api::stop_all_tunnels(svc).await?;
             Value::Null
         }
         other => return Err(AppError::UnknownMethod { method: other.to_string() }),

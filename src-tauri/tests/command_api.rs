@@ -6,6 +6,15 @@
 use janus_ssh_lib::commands::api;
 use janus_ssh_lib::domain::Behavior;
 use janus_ssh_lib::engine;
+use janus_ssh_lib::error::AppError;
+use janus_ssh_lib::persistence::atomic_json_store::AtomicJsonStore;
+use janus_ssh_lib::persistence::managed_pid_dao::{JsonManagedPIDDAO, ManagedPIDDAO};
+use janus_ssh_lib::persistence::profile_dao::{JsonProfileDAO, ProfileDAO};
+use janus_ssh_lib::persistence::settings_dao::SettingsDAO;
+use janus_ssh_lib::services::services_container::ServicesContainer;
+use janus_ssh_lib::settings::AppSettings;
+use janus_ssh_lib::ssh::ssh_process_manager::SshProcessManager;
+use std::sync::Arc;
 use uuid::Uuid;
 
 async fn bootstrap() -> (
@@ -76,4 +85,68 @@ async fn start_tunnel_on_disabled_profile_returns_none() {
     // 所以这里返回 None 而不是报错。
     let tunnel = api::start_tunnel(&svc, &created.id.to_string()).await.unwrap();
     assert!(tunnel.is_none());
+}
+
+/// A settings store whose writes always fail.
+struct FailingSettingsDAO;
+
+#[async_trait::async_trait]
+impl SettingsDAO for FailingSettingsDAO {
+    async fn load(&self) -> Result<AppSettings, AppError> {
+        Ok(AppSettings::default())
+    }
+    async fn save(&self, _settings: &AppSettings) -> Result<(), AppError> {
+        Err(AppError::Io {
+            path: "<settings>".into(),
+            reason: "the disk is full".into(),
+        })
+    }
+}
+
+/// A settings update that could not be persisted must not be published.
+///
+/// The shared cache is what the reconnect service reads its backoff
+/// policy from. A policy that was never written to disk must not be
+/// published: the next engine start would silently roll it back, and
+/// the user would be left with a policy that only exists until the app
+/// is restarted.
+#[tokio::test]
+async fn a_settings_update_that_fails_to_persist_never_reaches_the_shared_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AtomicJsonStore::new(dir.path()).await.unwrap();
+    let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
+    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
+    let settings_dao: Arc<dyn SettingsDAO> = Arc::new(FailingSettingsDAO);
+    let svc = ServicesContainer::bootstrap(
+        profile_dao,
+        settings_dao,
+        managed_pid_dao,
+        Arc::new(SshProcessManager::new()),
+    )
+    .await
+    .unwrap();
+
+    // A policy the user configured.
+    let mut settings = AppSettings::default();
+    settings.tunnel.backoff_policy.initial_delay_ms = 1234;
+
+    let err = api::update_settings(&svc, settings.clone())
+        .await
+        .expect_err("the write fails");
+    assert!(matches!(err, AppError::Io { .. }), "got: {err:?}");
+
+    // The shared cache still holds the old policy.
+    let cached = svc.settings.read().await.clone();
+    assert_eq!(
+        cached.tunnel.backoff_policy.initial_delay_ms,
+        AppSettings::default().tunnel.backoff_policy.initial_delay_ms,
+        "the cache was not published"
+    );
+    // And so does the service itself.
+    let held = svc.settings_service.read().await.get().await;
+    assert_eq!(
+        held.tunnel.backoff_policy.initial_delay_ms,
+        AppSettings::default().tunnel.backoff_policy.initial_delay_ms,
+        "the service kept the old settings"
+    );
 }

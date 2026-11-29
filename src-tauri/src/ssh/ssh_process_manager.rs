@@ -40,6 +40,14 @@ impl SshProcessHandle {
 pub trait SshProcessManaging: Send + Sync {
     async fn launch(&self, profile_id: Uuid, cmd: SshCommand) -> Result<SshProcessHandle, AppError>;
     async fn terminate(&self, profile_id: Uuid) -> Result<(), AppError>;
+    /// Terminate **one specific process** — the one a handle refers to.
+    ///
+    /// `terminate` kills whatever is registered for the profile, and
+    /// that is not necessarily the process the caller has in hand: a
+    /// newer process may have taken the slot in the meantime. A caller
+    /// that just spawned a process and wants *that* one gone asks for
+    /// it by pid.
+    async fn terminate_pid(&self, profile_id: Uuid, pid: i32) -> Result<(), AppError>;
     async fn terminate_all(&self) -> Result<(), AppError>;
     fn terminate_all_now(&self);
 }
@@ -170,7 +178,17 @@ impl SshProcessManaging for SshProcessManager {
             // stop. (It may already be gone: the reaper removed it.)
             return Ok(());
         };
-        terminate_pid(&self.live_pids, profile_id, pid).await;
+        terminate_pid_and_wait(&self.live_pids, profile_id, pid).await;
+        Ok(())
+    }
+
+    async fn terminate_pid(&self, profile_id: Uuid, pid: i32) -> Result<(), AppError> {
+        // A pid of zero is not a process: signalling it would hit the
+        // caller's own process group.
+        if pid <= 0 {
+            return Ok(());
+        }
+        terminate_pid_and_wait(&self.live_pids, profile_id, pid).await;
         Ok(())
     }
 
@@ -189,7 +207,7 @@ impl SshProcessManaging for SshProcessManager {
         for (id, pid) in pids {
             let live_pids = self.live_pids.clone();
             tasks.push(tokio::spawn(async move {
-                terminate_pid(&live_pids, id, pid).await;
+                terminate_pid_and_wait(&live_pids, id, pid).await;
             }));
         }
         for task in tasks {
@@ -225,7 +243,7 @@ impl SshProcessManaging for SshProcessManager {
 /// signal takes the helpers it spawned (a `ProxyCommand`, say) with it.
 /// Signalling only the ssh process would leave those helpers behind — the
 /// graceful path has to mean the same thing as the hard one.
-async fn terminate_pid(
+async fn terminate_pid_and_wait(
     live_pids: &Arc<tokio::sync::Mutex<std::collections::HashMap<Uuid, i32>>>,
     profile_id: Uuid,
     pid: i32,

@@ -87,7 +87,7 @@ pub async fn stop_tunnel(svc: &ServicesContainer, profile_id: &str) -> Result<()
     svc.tunnel_service.stop(uuid).await
 }
 
-pub async fn stop_all_tunnels(svc: &ServicesContainer) -> Result<(), AppError> {
+pub async fn stop_all_tunnels(svc: &ServicesContainer) -> Result<usize, AppError> {
     svc.tunnel_service.stop_all().await
 }
 
@@ -120,12 +120,20 @@ pub async fn update_settings(svc: &ServicesContainer, settings: AppSettings) -> 
     if settings == current {
         return Ok(());
     }
-    *svc.settings.write().await = settings.clone();
+    // The write comes **first**. The shared cache is what the reconnect
+    // service reads its backoff policy from — and a policy that was never
+    // persisted must not be published: the next engine start would
+    // silently roll it back, and the user would be left with a policy
+    // that only exists until the app is restarted.
+    let persisted = settings.clone();
     svc.settings_service
         .write()
         .await
         .update(|s| {
-            *s = settings;
+            *s = persisted;
         })
-        .await
+        .await?;
+    // The write succeeded — now the cache may be published.
+    *svc.settings.write().await = settings;
+    Ok(())
 }

@@ -97,11 +97,42 @@ impl Tunnel {
     /// caller that will eventually write them wrong (the reason the
     /// natural-death path used to duplicate `mark_stopped` field by field
     /// is exactly the kind of copy that goes stale).
+    ///
+    /// **The pid is cleared even when the process may still be alive.**
+    /// The stop-timeout path is the case that matters: the ssh process
+    /// did not go away, and the tunnel says "failed" — but the engine can
+    /// still kill it, because the process manager keeps track of the pid
+    /// it spawned. The tunnel's `pid` is the tunnel's *own* view of the
+    /// world ("this tunnel has no process of its own any more"); a
+    /// process that outlived its tunnel is the manager's business.
     pub fn mark_failed(&mut self, now: DateTime<Utc>, error: impl Into<String>) {
         self.state = TunnelState::Error;
         self.stopped_at = Some(now);
         self.pid = None;
         self.last_error = Some(error.into());
+    }
+
+    /// The tunnel is down, and it is coming back.
+    ///
+    /// This is the state a tunnel is in **while it waits for its next
+    /// attempt**. It is not `Error`: an error is the end of the road,
+    /// and this is not — the retry is on its way.
+    ///
+    /// It matters beyond the wording: the daemon's idle watchdog counts
+    /// a `Reconnecting` tunnel as *alive* (so does the CLI's "is it
+    /// running?" check). A tunnel that says `Error` while its retry is
+    /// waiting looks idle to the watchdog — and the daemon walks away
+    /// from it, taking the pending retry with it.
+    ///
+    /// `error` is the reason the tunnel went down. It is **kept**, not
+    /// cleared: the user has to see why the tunnel is not up, and the
+    /// attempt that is on its way has not fixed that yet. It is `None`
+    /// when the tunnel ended without a fault (a clean exit).
+    pub fn mark_reconnecting(&mut self, now: DateTime<Utc>, error: Option<String>) {
+        self.state = TunnelState::Reconnecting;
+        self.pid = None;
+        self.stopped_at = Some(now);
+        self.last_error = error;
     }
 }
 

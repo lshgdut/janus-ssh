@@ -1,9 +1,9 @@
 //! The `tunnel` and `daemon` subcommands without an engine.
 //!
-//! Every assertion here is **offline**: no engine is started, no ssh
-//! process is spawned. That is the point — these are the paths a script
-//! hits when the app is not running, and the ones that must *not* leave a
-//! background process behind.
+//! Almost every assertion here is **offline**: no engine is started, no
+//! ssh process is spawned. That is the point — these are the paths a
+//! script hits when the app is not running, and the ones that must
+//! *not* leave a background process behind.
 //!
 //! The one command that does start something — `tunnel start` — starts a
 //! **stub** (`JANUS_SSH_DAEMON_BIN`): a script that writes a marker file
@@ -11,13 +11,19 @@
 //! integration test `current_exe()` is the test binary itself, and running
 //! it with `serve` would run the whole test suite again.
 //!
+//! The **last** test in this file is the exception: it drives a real
+//! engine (the `support` helper) to check what `stop-all` counts.
+//!
 //! `JANUS_DATA_DIR` is a **process-wide** environment variable, so the
 //! tests in this file cannot run in parallel. Every test takes the lock
 //! first.
 
+mod support;
+
 use janus_ssh_lib::cli::{run, CliOutcome};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Serializes the tests — they all write the same environment variable.
 static ENV: Mutex<()> = Mutex::new(());
@@ -382,5 +388,79 @@ fn daemon_stub(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     (stub, marker)
+}
+
+/// `stop-all` counts the tunnels it **stopped**.
+///
+/// A tunnel that is waiting for its retry is down — but it is not idle:
+/// the stop cancels the retry. The count has to include it: "stopped: 0"
+/// for a tunnel that was just cancelled is a lie (the user would think
+/// nothing was running).
+#[cfg(unix)]
+#[test]
+fn stopping_everything_counts_a_tunnel_that_is_waiting_for_its_retry() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let engine = support::Engine::start();
+    std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
+
+    // A fake ssh that dies at once: the tunnel goes down and waits for
+    // its retry.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-ssh-dies");
+    std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::set_var("JANUS_SSH_BIN", &script);
+
+    let add = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "doomed",
+        "--host",
+        "localhost",
+    ]);
+    assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
+
+    let start = run_argv(&["tunnel", "start", "doomed"]);
+    assert_eq!(start.exit_code, 0, "stderr: {}", start.stderr);
+
+    // The ssh process dies at once — the tunnel waits for its retry.
+    // (Waiting for the state, not guessing a sleep: the shell script
+    // takes a moment to come up and to die.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let status = run_argv(&["tunnel", "status", "--json"]);
+        assert_eq!(status.exit_code, 0, "stderr: {}", status.stderr);
+        if status.stdout.contains("Reconnecting") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tunnel never started waiting for its retry: {}",
+            status.stdout
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        status.stdout.contains("\"last_error\":\"ssh exited"),
+        "the reason is kept: {}",
+        status.stdout
+    );
+
+    // "Stop everything" — and the waiting tunnel is counted.
+    let stop = run_argv(&["tunnel", "stop-all", "--json"]);
+    assert_eq!(stop.exit_code, 0, "stderr: {}", stop.stderr);
+    assert!(
+        stop.stdout.contains("\"stopped\":1"),
+        "the waiting tunnel was counted: {}",
+        stop.stdout
+    );
+
+    std::env::remove_var("JANUS_SSH_BIN");
+    std::env::remove_var("JANUS_DATA_DIR");
+    engine.stop();
 }
 

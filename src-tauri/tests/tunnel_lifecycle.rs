@@ -187,6 +187,46 @@ fn write_profile(dir: &Path, name: &str, auto_reconnect: bool) -> Uuid {
     id
 }
 
+/// Write **two** profiles — for the case where more than one tunnel has
+/// to be reported.
+fn write_two_profiles(dir: &Path) -> (Uuid, Uuid) {
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let now = chrono::Utc::now().to_rfc3339();
+    let one = |id: Uuid, name: &str, local_port: u16| {
+        serde_json::json!({
+            "id": id.to_string(),
+            "name": name,
+            "ssh_host_alias": "localhost",
+            "forwards": [{
+                "id": Uuid::new_v4().to_string(),
+                "local_host": "127.0.0.1",
+                "local_port": local_port,
+                "remote_host": "127.0.0.1",
+                "remote_port": 80,
+                "label": Value::Null,
+            }],
+            "behavior": {
+                "enabled": true,
+                "auto_reconnect": false,
+                "auto_start": false,
+            },
+            "created_at": now,
+            "updated_at": now,
+        })
+    };
+    let envelope = serde_json::json!({
+        "version": 1,
+        "profiles": [one(first, "one", 18080), one(second, "two", 18081)],
+    });
+    std::fs::write(
+        dir.join("profiles.json"),
+        serde_json::to_string_pretty(&envelope).unwrap(),
+    )
+    .unwrap();
+    (first, second)
+}
+
 /// The PID registry — a plain JSON array.
 fn read_registry(dir: &Path) -> Vec<Value> {
     match std::fs::read_to_string(dir.join("managed_pids.json")) {
@@ -302,11 +342,15 @@ async fn a_dying_ssh_process_fails_the_tunnel_and_reconnects_once() {
     kill(first_pid);
 
     // The tunnel says so — and says why.
+    //
+    // The state is `Reconnecting`, not `Error`: the retry is on its way,
+    // and a tunnel that is waiting for it is **alive** — the daemon's
+    // idle watchdog must not walk away from it.
     let failed = wait_for_state(&engine, profile_id, Duration::from_secs(5), |t| {
-        t.state == TunnelState::Error
+        t.state == TunnelState::Reconnecting
     })
     .await
-    .expect("the tunnel failed");
+    .expect("the tunnel is reconnecting");
     assert!(
         failed.last_error.is_some(),
         "the failure is recorded: {failed:?}"
@@ -318,7 +362,11 @@ async fn a_dying_ssh_process_fails_the_tunnel_and_reconnects_once() {
         Some("ssh exited: code=None signal=Some(9)"),
         "the failure says what happened: {failed:?}"
     );
-    assert!(failed.pid.is_none(), "a failed tunnel has no pid");
+    assert!(failed.pid.is_none(), "a down tunnel has no pid");
+    assert!(
+        janus_ssh_lib::cli::tunnel_is_running(&failed),
+        "a tunnel that is waiting for its retry is alive: {failed:?}"
+    );
 
     // ... and it comes back: a **new** process, with a new pid.
     let back = wait_for_state(&engine, profile_id, Duration::from_secs(15), |t| {
@@ -438,13 +486,17 @@ async fn a_ssh_that_dies_immediately_is_not_retried_once_a_second() {
         times.len() <= 5,
         "the attempts converge instead of running at 1 Hz: {times:?}"
     );
+    // **Four** attempts, not three: the gap assertions below look at the
+    // third gap, and a test that indexes past the end of its own vector
+    // dies with an index panic instead of a readable failure.
     assert!(
-        times.len() >= 3,
+        times.len() >= 4,
         "the tunnel really was brought back: {times:?}"
     );
 
     // The gaps grow: the backoff escalates.
     let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() >= 3, "enough gaps to look at: {gaps:?}");
     assert!(gaps[0] >= Duration::from_millis(900), "the first retry waits a second: {gaps:?}");
     assert!(gaps[1] >= Duration::from_millis(1800), "the second retry waits two: {gaps:?}");
     assert!(gaps[2] >= Duration::from_millis(3500), "the third retry waits four: {gaps:?}");
@@ -668,6 +720,9 @@ impl SshProcessManaging for SilentSshManager {
     async fn terminate(&self, _profile_id: Uuid) -> Result<(), AppError> {
         Ok(())
     }
+    async fn terminate_pid(&self, _profile_id: Uuid, _pid: i32) -> Result<(), AppError> {
+        Ok(())
+    }
     async fn terminate_all(&self) -> Result<(), AppError> {
         Ok(())
     }
@@ -733,4 +788,219 @@ async fn a_tunnel_that_cannot_be_stopped_is_left_in_error_and_says_which_one() {
     );
 
     std::env::remove_var("JANUS_SSH_BIN");
+}
+
+/// `stop_all` names **every** tunnel that refused to stop.
+///
+/// One stuck tunnel is not enough: the error has to carry the ids of
+/// **all** of them, or the user does not know which ones are still
+/// running (spec §7.2). The CLI only renders the message — that the
+/// engine really collects every id is what is tested here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_all_names_every_tunnel_that_refused_to_stop() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, _log) = fake_ssh(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+
+    let (first, second) = write_two_profiles(dir.path());
+
+    // The same engine, with a process that never reports its exit.
+    let store = AtomicJsonStore::new(dir.path()).await.unwrap();
+    let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
+    let settings_dao: Arc<dyn SettingsDAO> = Arc::new(JsonSettingsDAO::new(store.clone()));
+    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
+    let engine = ServicesContainer::bootstrap(
+        profile_dao,
+        settings_dao,
+        managed_pid_dao,
+        Arc::new(SilentSshManager),
+    )
+    .await
+    .unwrap();
+
+    engine.tunnel_service.start(first).await.unwrap();
+    engine.tunnel_service.start(second).await.unwrap();
+
+    // Both of them refuse to stop — and **both** are named.
+    let err = engine
+        .tunnel_service
+        .stop_all()
+        .await
+        .expect_err("the stop times out");
+    match &err {
+        AppError::TunnelStopTimeout { profile_ids, .. } => {
+            assert!(
+                profile_ids.contains(&first.to_string()),
+                "the error names the first tunnel: {err:?}"
+            );
+            assert!(
+                profile_ids.contains(&second.to_string()),
+                "the error names the second tunnel: {err:?}"
+            );
+        }
+        other => panic!("expected a stop timeout, got {other:?}"),
+    }
+
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
+/// A tunnel that is waiting for its retry says so — and it is **alive**.
+///
+/// The state is what the daemon's idle watchdog and the CLI's "is it
+/// running?" check look at. A tunnel that says `Error` while its retry
+/// is waiting looks idle: the daemon walks away from it, and the retry
+/// dies with it. `Reconnecting` is what keeps both honest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_that_is_waiting_for_its_retry_says_reconnecting() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, log) = fake_ssh_that_dies(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+    // A long first delay: the tunnel stays in the backoff window while
+    // the test looks at it.
+    write_settings(
+        dir.path(),
+        serde_json::json!({
+            "initial_delay_ms": 3000,
+            "multiplier": 2.0,
+            "max_delay_ms": 30000,
+            "max_attempts": null,
+        }),
+    );
+
+    let profile_id = write_profile(dir.path(), "doomed", true);
+    let engine = engine::bootstrap(dir.path()).await.unwrap();
+
+    engine.tunnel_service.start(profile_id).await.unwrap();
+    assert_eq!(
+        wait_for_start_count(&log, 1, Duration::from_secs(10)).await,
+        1,
+        "the fake ssh started once"
+    );
+
+    // The process died — the tunnel is waiting for the next attempt.
+    let waiting = wait_for_state(&engine, profile_id, Duration::from_secs(5), |t| {
+        t.state == TunnelState::Reconnecting
+    })
+    .await
+    .expect("the tunnel is reconnecting");
+    assert!(
+        waiting.last_error.is_some(),
+        "the reason it went down is kept: {waiting:?}"
+    );
+    assert!(
+        janus_ssh_lib::cli::tunnel_is_running(&waiting),
+        "a tunnel that is waiting for its retry counts as running: {waiting:?}"
+    );
+
+    // And the user can stop it — the pending retry is cancelled.
+    engine.tunnel_service.stop(profile_id).await.unwrap();
+    let stopped = engine.tunnel_service.get(&profile_id).await.unwrap();
+    assert_eq!(stopped.state, TunnelState::Stopped, "the tunnel was stopped");
+    assert!(
+        !janus_ssh_lib::cli::tunnel_is_running(&stopped),
+        "a stopped tunnel is not running: {stopped:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(start_count(&log), 1, "the retry did not happen");
+
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
+/// The daemon's idle watchdog must not cut the auto-reconnect short.
+///
+/// The daemon exits when nothing is running for `idle_timeout` seconds
+/// (60 by default). A tunnel that is **reconnecting** is not idle — its
+/// retry is on its way. Without that, the daemon quits at t≈60s and
+/// takes the pending retry with it: "auto-reconnect" would mean "five
+/// retries and then silence", and `tunnel status` would answer "no
+/// tunnels running".
+///
+/// **The observation window is 90 seconds** — long enough for the
+/// watchdog to have fired (at 60s) and for the tunnel to have been
+/// retried past that point. The test is slow on purpose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daemon_outlives_the_backoff_of_a_tunnel_that_keeps_dying() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, log) = fake_ssh_that_dies(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_DATA_DIR", dir.path());
+
+    let profile_id = write_profile(dir.path(), "doomed", true);
+
+    // The **real daemon**, with the default idle timeout — the very
+    // code the `serve` subcommand runs.
+    let daemon = std::thread::spawn(|| janus_ssh_lib::cli::daemon::serve(60));
+
+    // Wait for it to register itself.
+    let mut link = wait_for_engine(Duration::from_secs(10)).await;
+
+    // Start the tunnel.
+    link.call(
+        janus_ssh_lib::ipc::method::START_TUNNEL,
+        serde_json::json!({ "profile_id": profile_id.to_string() }),
+    )
+    .await
+    .expect("the tunnel starts");
+
+    // The retry works at all: the ssh process dies at once and the
+    // tunnel comes back.
+    assert!(
+        wait_for_start_count(&log, 2, Duration::from_secs(10)).await >= 2,
+        "the tunnel was retried"
+    );
+
+    // ... and 90 seconds later — long past the 60-second idle timeout —
+    // the daemon is still there.
+    tokio::time::sleep(Duration::from_secs(90)).await;
+
+    let alive = janus_ssh_lib::cli::engine_link::EngineLink::open_existing().await;
+    assert!(
+        matches!(alive, Ok(Some(_))),
+        "the daemon is still running after 90 seconds"
+    );
+
+    // And the retries are still going: the attempts land at 0s, 1s, 3s,
+    // 7s, 15s, 31s and 61s — seven of them.
+    let attempts = start_count(&log);
+    assert!(
+        attempts >= 7,
+        "the retries are still going after 90 seconds: {attempts}"
+    );
+
+    // Clean up: the daemon stops its tunnels and goes away.
+    let _ = link
+        .call(
+            janus_ssh_lib::ipc::method::ENGINE_SHUTDOWN,
+            serde_json::json!({}),
+        )
+        .await;
+    let outcome = daemon.join().expect("the daemon thread ends");
+    assert_eq!(
+        outcome.exit_code, 0,
+        "the daemon shut down cleanly: {}",
+        outcome.stderr
+    );
+
+    std::env::remove_var("JANUS_DATA_DIR");
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
+/// Wait for the daemon to register itself — and hand back the link.
+async fn wait_for_engine(timeout: Duration) -> janus_ssh_lib::cli::engine_link::EngineLink {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match janus_ssh_lib::cli::engine_link::EngineLink::open_existing().await {
+            Ok(Some(link)) => return link,
+            Ok(None) => {}
+            Err(e) => panic!("the daemon cannot be reached: {e}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon did not register itself"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
