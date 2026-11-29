@@ -1,5 +1,3 @@
-use crate::domain::Profile;
-use crate::error::AppError;
 use crate::settings::BackoffPolicy;
 use std::collections::HashSet;
 use tokio::sync::Mutex;
@@ -61,11 +59,18 @@ impl ReconnectService {
         ReconnectDecision::Reconnect { after_ms: delay_ms }
     }
 
-    pub async fn schedule(&self, _profile: &Profile) -> Result<(), AppError> {
-        Ok(())
+    /// Cancel the reconnect attempts of a profile.
+    ///
+    /// The user stopped it: no scheduled reconnect may bring it back, and
+    /// the next start begins at the first backoff step again.
+    pub async fn cancel(&self, profile_id: Uuid) {
+        self.attempt_count.lock().await.insert(profile_id, 0);
     }
 
-    pub async fn cancel(&self, _profile_id: Uuid) {}
+    /// Cancel the reconnect attempts of every profile.
+    pub async fn cancel_all(&self) {
+        self.attempt_count.lock().await.clear();
+    }
 }
 
 fn backoff_delay(attempt: u32, policy: &BackoffPolicy) -> u64 {

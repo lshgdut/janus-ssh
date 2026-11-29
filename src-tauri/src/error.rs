@@ -84,6 +84,15 @@ pub enum AppError {
         reason: Option<String>,
     },
 
+    /// The tunnel did not stop in time.
+    ///
+    /// `stop` promises that the ssh process is gone when it returns. When
+    /// that promise cannot be kept the engine says so — a stop that reports
+    /// success while the process is still running is a lie the CLI would
+    /// pass on to a script.
+    #[error("the tunnel for profile {profile_id} did not stop within {timeout_ms}ms")]
+    TunnelStopTimeout { profile_id: String, timeout_ms: u64 },
+
     // Persistence
     #[error("I/O error at {path}: {reason}")]
     Io { path: String, reason: String },

@@ -1,6 +1,7 @@
 use crate::domain::ManagedPID;
 use crate::error::AppError;
 use crate::persistence::managed_pid_dao::ManagedPIDDAO;
+use crate::posix;
 use chrono::Utc;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -34,22 +35,14 @@ impl ManagedPIDService {
         let entries = self.dao.load_all().await?;
         let mut killed = 0;
         for entry in entries {
-            if !pid_is_alive(entry.pid) {
+            if !posix::process_is_alive(entry.pid) {
                 // Best-effort: send SIGKILL via negative-pid (process group)
-                unsafe { libc_kill(-entry.pid, 9) };
+                // SAFETY: the pid is one this engine recorded.
+                unsafe { posix::kill(-entry.pid, posix::SIGKILL) };
                 self.dao.delete(entry.pid).await?;
                 killed += 1;
             }
         }
         Ok(killed)
     }
-}
-
-fn pid_is_alive(pid: i32) -> bool {
-    unsafe { libc_kill(pid, 0) == 0 }
-}
-
-unsafe fn libc_kill(pid: i32, sig: i32) -> i32 {
-    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-    kill(pid, sig)
 }

@@ -14,6 +14,7 @@ use crate::cli::{block_on, decode, load_managed_pids, load_profiles, CliOutcome}
 use crate::domain::{ManagedPID, Profile, Tunnel, TunnelState};
 use crate::error::AppError;
 use crate::ipc::method as methods;
+use crate::posix::process_is_alive;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -271,37 +272,6 @@ async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
     Ok(pid.filter(|p| process_is_alive(*p)))
 }
 
-/// Is this ssh process still alive?
-///
-/// `kill(pid, 0)` asks the kernel about a process without signalling it:
-/// it succeeds while the process exists and fails with `ESRCH` once it is
-/// gone.
-#[cfg(unix)]
-fn process_is_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: signal 0 does not signal anything — it only asks the kernel
-    // whether the process exists.
-    let rc = unsafe { crate::ssh::ssh_process_manager::libc_kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    // `EPERM` means the process is there but belongs to another user: it is
-    // alive, and definitely not ours to replace. (`EPERM` is 1 on every
-    // Unix platform.)
-    std::io::Error::last_os_error().raw_os_error() == Some(1)
-}
-
-/// Without a way to ask, assume the process is alive.
-///
-/// The safe direction: a live process must not be orphaned, so refusing to
-/// start is the answer that cannot hurt.
-#[cfg(not(unix))]
-fn process_is_alive(_pid: i32) -> bool {
-    true
-}
-
 /// Does this tunnel still have a live ssh process?
 ///
 /// `Stopped` and `Error` do not: the process is gone, or never came up.
@@ -393,30 +363,5 @@ mod tests {
             stopped_at: None,
             last_error: None,
         }
-    }
-
-    /// The liveness check is what keeps a stale pid from blocking a start.
-    #[cfg(unix)]
-    #[test]
-    fn a_live_process_is_alive_and_a_dead_one_is_not() {
-        // A process that is certainly gone.
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        let dead_pid = gone.id() as i32;
-        gone.wait().unwrap();
-        assert!(!process_is_alive(dead_pid), "pid {dead_pid} is gone");
-
-        // A process that is certainly there.
-        let mut alive = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let live_pid = alive.id() as i32;
-        assert!(process_is_alive(live_pid), "pid {live_pid} is running");
-        let _ = alive.kill();
-        let _ = alive.wait();
-
-        // A pid that cannot exist.
-        assert!(!process_is_alive(0));
-        assert!(!process_is_alive(-1));
     }
 }

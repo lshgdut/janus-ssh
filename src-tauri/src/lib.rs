@@ -8,6 +8,7 @@ pub mod error;
 pub mod gui;
 pub mod ipc;
 pub mod persistence;
+pub mod posix;
 pub mod schema_version;
 pub mod services;
 pub mod settings;

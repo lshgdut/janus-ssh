@@ -155,7 +155,7 @@ fn terminate(pid: u32) {
     // SAFETY: `kill` with `SIGTERM` on a pid we own (or that has already
     // exited) is safe; the worst case is `ESRCH`.
     unsafe {
-        crate::ssh::ssh_process_manager::libc_kill(pid as i32, 15);
+        crate::posix::kill(pid as i32, crate::posix::SIGTERM);
     }
 }
 
