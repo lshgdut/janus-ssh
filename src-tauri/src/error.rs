@@ -44,14 +44,14 @@ pub enum AppError {
     },
 
     // Persistence
-    #[error("I/O error at {path}: {source}")]
-    Io { path: String, source: String },
+    #[error("I/O error at {path}: {reason}")]
+    Io { path: String, reason: String },
 
-    #[error("Decode error at {path}: {source}")]
-    Decode { path: String, source: String },
+    #[error("Decode error at {path}: {reason}")]
+    Decode { path: String, reason: String },
 
-    #[error("Encode error at {path}: {source}")]
-    Encode { path: String, source: String },
+    #[error("Encode error at {path}: {reason}")]
+    Encode { path: String, reason: String },
 
     #[error("Config file is from a newer version (found: {found}, supported: {supported})")]
     SchemaVersionTooNew { found: i32, supported: i32 },
@@ -59,8 +59,8 @@ pub enum AppError {
     #[error("Config file is too old (found: {found}, supported: {supported})")]
     SchemaVersionTooOld { found: i32, supported: i32 },
 
-    #[error("Backup failed at {path}: {source}")]
-    BackupFailed { path: String, source: String },
+    #[error("Backup failed at {path}: {reason}")]
+    BackupFailed { path: String, reason: String },
 
     #[error("Resource locked: {resource}")]
     LockUnavailable { resource: String },
@@ -81,7 +81,7 @@ impl From<std::io::Error> for AppError {
     fn from(e: std::io::Error) -> Self {
         AppError::Io {
             path: "<io>".to_string(),
-            source: e.to_string(),
+            reason: e.to_string(),
         }
     }
 }
@@ -90,7 +90,7 @@ impl From<serde_json::Error> for AppError {
     fn from(e: serde_json::Error) -> Self {
         AppError::Decode {
             path: "<json>".to_string(),
-            source: e.to_string(),
+            reason: e.to_string(),
         }
     }
 }
@@ -99,7 +99,7 @@ impl From<tokio::task::JoinError> for AppError {
     fn from(e: tokio::task::JoinError) -> Self {
         AppError::Io {
             path: "<task>".to_string(),
-            source: e.to_string(),
+            reason: e.to_string(),
         }
     }
 }

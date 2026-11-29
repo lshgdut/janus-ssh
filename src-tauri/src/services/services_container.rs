@@ -52,11 +52,11 @@ impl ServicesContainer {
         let profiles = profile_dao.load_all().await?;
         let settings = settings_dao.load().await?;
 
-        let profile_service = ProfileService::new(profile_dao.clone(), profiles);
-        let settings_service = SettingsService::new(settings_dao.clone(), settings.clone());
-        let reconnect_service = ReconnectService::new();
-        let managed_pid_service = ManagedPIDService::new(managed_pid_dao.clone());
-        let ssh_config_service = SshConfigService::new();
+        let profile_service = Arc::new(RwLock::new(ProfileService::new(profile_dao.clone(), profiles)));
+        let settings_service = Arc::new(RwLock::new(SettingsService::new(settings_dao.clone(), settings.clone())));
+        let reconnect_service = Arc::new(ReconnectService::new());
+        let managed_pid_service = Arc::new(ManagedPIDService::new(managed_pid_dao.clone()));
+        let ssh_config_service = Arc::new(SshConfigService::new());
         let tunnel_service = TunnelService::new(
             profile_service.clone(),
             ssh_manager.clone(),
@@ -68,8 +68,8 @@ impl ServicesContainer {
             profile_dao,
             settings_dao,
             managed_pid_dao,
-            profile_service: Arc::new(RwLock::new(profile_service)),
-            settings_service: Arc::new(RwLock::new(settings_service)),
+            profile_service,
+            settings_service,
             tunnel_service: Arc::new(tunnel_service),
             reconnect_service,
             managed_pid_service,

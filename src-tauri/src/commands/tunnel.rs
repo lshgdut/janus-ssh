@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 #[tauri::command]
 pub async fn list_tunnels(state: State<'_, ServicesContainer>) -> Result<Vec<Tunnel>, String> {
-    state.tunnel_service.list().await.map_err(|e| e.to_string())
+    Ok(state.tunnel_service.list().await)
 }
 
 #[tauri::command]

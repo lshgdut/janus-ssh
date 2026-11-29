@@ -27,7 +27,7 @@ impl ManagedPIDDAO for JsonManagedPIDDAO {
     async fn load_all(&self) -> Result<Vec<ManagedPID>, AppError> {
         match self.store.read::<Vec<ManagedPID>>(MANAGED_PIDS_FILE).await {
             Ok(v) => Ok(v),
-            Err(AppError::Io { source, .. }) if source.contains("not found") => Ok(Vec::new()),
+            Err(AppError::Io { reason, .. }) if reason.contains("not found") => Ok(Vec::new()),
             Err(e) => Err(e),
         }
     }

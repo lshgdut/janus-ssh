@@ -1,3 +1,4 @@
+#[cfg(feature = "gui")]
 pub mod commands;
 pub mod domain;
 pub mod error;
@@ -7,20 +8,26 @@ pub mod services;
 pub mod settings;
 pub mod ssh;
 
-use crate::error::AppError;
+#[cfg(feature = "gui")]
 use crate::persistence::{
     atomic_json_store::AtomicJsonStore,
     managed_pid_dao::{JsonManagedPIDDAO, ManagedPIDDAO},
     profile_dao::{JsonProfileDAO, ProfileDAO},
     settings_dao::{JsonSettingsDAO, SettingsDAO},
 };
+#[cfg(feature = "gui")]
 use crate::services::services_container::ServicesContainer;
+#[cfg(feature = "gui")]
 use crate::ssh::ssh_process_manager::SshProcessManager;
+#[cfg(feature = "gui")]
 use std::sync::Arc;
+#[cfg(feature = "gui")]
 use tauri::Manager;
+#[cfg(feature = "gui")]
 use tracing_subscriber::{fmt, EnvFilter};
 
 /// Entry point — wires everything together.
+#[cfg(feature = "gui")]
 pub fn run() {
     // Logging
     let _ = fmt()
@@ -47,7 +54,7 @@ pub fn run() {
 
             let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
             let settings_dao: Arc<dyn SettingsDAO> = Arc::new(JsonSettingsDAO::new(store.clone()));
-            let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAOImpl::new(store));
+            let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
 
             // SSH process manager
             let ssh_manager: Arc<dyn crate::ssh::ssh_process_manager::SshProcessManaging> =
@@ -83,9 +90,4 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
-}
-
-#[allow(dead_code)]
-fn _unused() -> Result<(), AppError> {
-    Ok(())
 }

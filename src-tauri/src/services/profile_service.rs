@@ -1,4 +1,4 @@
-use crate::domain::{Behavior, PortForward, Profile, ValidationIssue};
+use crate::domain::{Behavior, PortForward, Profile};
 use crate::error::AppError;
 use crate::persistence::profile_dao::ProfileDAO;
 use chrono::Utc;

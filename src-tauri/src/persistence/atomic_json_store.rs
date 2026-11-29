@@ -2,6 +2,7 @@ use crate::error::AppError;
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::fs;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -13,11 +14,15 @@ use tracing::{debug, warn};
 /// 2. Writes use tmp-file + fsync + rename for crash safety.
 /// 3. Each write creates a timestamped `.bak` in `backups/` (rolling, keeps `max_backups`).
 /// 4. Concurrent writes to the same path are serialized via per-file `Mutex`.
+///
+/// Cloning shares the same store (including the lock map), so several DAOs can
+/// be built from one instance.
+#[derive(Clone)]
 pub struct AtomicJsonStore {
     base_dir: PathBuf,
     backups_dir: PathBuf,
     max_backups: usize,
-    locks: Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>,
+    locks: Arc<Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<()>>>>>,
 }
 
 impl AtomicJsonStore {
@@ -30,7 +35,7 @@ impl AtomicJsonStore {
             base_dir,
             backups_dir,
             max_backups: 10,
-            locks: Mutex::new(std::collections::HashMap::new()),
+            locks: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -61,19 +66,19 @@ impl AtomicJsonStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(AppError::Io {
                     path: path.display().to_string(),
-                    source: "file not found".to_string(),
+                    reason: "file not found".to_string(),
                 });
             }
             Err(e) => {
                 return Err(AppError::Io {
                     path: path.display().to_string(),
-                    source: e.to_string(),
+                    reason: e.to_string(),
                 });
             }
         };
         serde_json::from_slice(&data).map_err(|e| AppError::Decode {
             path: path.display().to_string(),
-            source: e.to_string(),
+            reason: e.to_string(),
         })
     }
 
@@ -91,7 +96,7 @@ impl AtomicJsonStore {
         // 1. Serialize
         let bytes = serde_json::to_vec_pretty(value).map_err(|e| AppError::Encode {
             path: path.display().to_string(),
-            source: e.to_string(),
+            reason: e.to_string(),
         })?;
 
         // 2. Create timestamped backup of existing file (best-effort)
@@ -108,7 +113,7 @@ impl AtomicJsonStore {
         {
             let mut f = fs::File::create(&tmp_path).await.map_err(|e| AppError::Io {
                 path: tmp_path.display().to_string(),
-                source: e.to_string(),
+                reason: e.to_string(),
             })?;
             use tokio::io::AsyncWriteExt;
             f.write_all(&bytes).await?;
@@ -120,7 +125,7 @@ impl AtomicJsonStore {
             let _ = fs::remove_file(&tmp_path).await;
             return Err(AppError::Io {
                 path: path.display().to_string(),
-                source: format!("rename failed: {}", e),
+                reason: format!("rename failed: {}", e),
             });
         }
 
@@ -139,7 +144,7 @@ impl AtomicJsonStore {
         let backup_path = self.backups_dir.join(backup_name);
         fs::copy(path, &backup_path).await.map_err(|e| AppError::BackupFailed {
             path: backup_path.display().to_string(),
-            source: e.to_string(),
+            reason: e.to_string(),
         })?;
         self.prune_backups(stem, ext).await;
         Ok(())
@@ -168,11 +173,11 @@ impl AtomicJsonStore {
         }
     }
 
-    async fn lock_for(&self, path: &Path) -> std::sync::Arc<Mutex<()>> {
+    async fn lock_for(&self, path: &Path) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks
             .entry(path.to_path_buf())
-            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 }
