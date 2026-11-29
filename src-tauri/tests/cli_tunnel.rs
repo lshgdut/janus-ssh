@@ -48,6 +48,26 @@ fn assert_no_engine(dir: &Path) {
     );
 }
 
+/// The pids in the PID registry — **parsed**, never matched as text.
+///
+/// A pid is a number, and a number of four or five digits can turn up
+/// inside a profile id or a timestamp as well. A substring match on the
+/// file would find those too, and the assertion would flake on a
+/// coincidence. The registry is read as data: the `pid` field of every
+/// entry.
+#[cfg(unix)]
+fn read_registry(dir: &Path) -> Vec<i64> {
+    let Ok(raw) = std::fs::read_to_string(dir.join("managed_pids.json")) else {
+        // No registry at all — nothing is registered.
+        return Vec::new();
+    };
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    entries
+        .iter()
+        .filter_map(|entry| entry["pid"].as_i64())
+        .collect()
+}
+
 #[test]
 fn tunnel_and_daemon_commands_without_an_engine() {
     let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
@@ -376,10 +396,10 @@ fn a_stale_registry_entry_does_not_block_a_start() {
         start.stderr
     );
     // And the stale entry is gone from the registry.
-    let swept = std::fs::read_to_string(dir.path().join("managed_pids.json")).unwrap();
+    let swept = read_registry(dir.path());
     assert!(
-        !swept.contains(&pid.to_string()),
-        "the stale entry was swept: {swept}"
+        !swept.contains(&(pid as i64)),
+        "the stale entry was swept: {swept:?}"
     );
 
     std::env::remove_var("JANUS_SSH_DAEMON_BIN");
