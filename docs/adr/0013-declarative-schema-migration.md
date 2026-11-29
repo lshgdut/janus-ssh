@@ -92,7 +92,7 @@ match SchemaVersion::from_i32(envelope.version) {
 
 ## Rationale
 
-**Enum instead of raw `i32`:** The compiler enforces exhaustive matching — adding `V2` requires updating every match arm. The enum stays the **typed source** of the version; only the wire format is a plain integer (see below).
+**Enum instead of raw `i32`:** The enum is the **typed vocabulary** of versions — `SchemaVersion::CURRENT` is the single source of truth, and the code reads as "v1" rather than "1". Note that the compiler does *not* enforce exhaustiveness here: `from_i32` matches on a bare `i32` with a `_ => None` catch-all, so adding `V2` compiles with no match-arm changes. The requirement to add a `from_i32` arm is a **convention**, not a compiler guarantee. Only the wire format is a plain integer (see below).
 
 **`version` is an integer on the wire:** `SchemaVersion` is a unit-variant enum, which serde serializes as the string `"V1"`. The envelope carries a plain `i32` instead, so `version` reads as `1` in the file and matches the `SchemaVersionTooNew { found: i32 }` error shape. Typed at the source, integer on disk — the two are not in conflict.
 
@@ -111,7 +111,9 @@ The payload now lives under an explicit `profiles` key.
 - Type-safe migration boundary
 - Compilable list of all supported versions
 - Easy to add a migration chain when v2 lands
-- Exactly one place to bump when the envelope shape changes
+- Exactly one *constant* to bump when the envelope shape changes — though
+  bumping it is three edits: a new variant, a `from_i32` arm, and repointing
+  `SchemaVersion::CURRENT`
 - The envelope is no longer generic. `VersionedEnvelope<T>` had a single user (`profiles.json`); `settings.json` and `managed_pids.json` are stored plain. A concrete `ProfileEnvelope` is simpler than a generic that only one call site uses.
 
 **Cost:**
