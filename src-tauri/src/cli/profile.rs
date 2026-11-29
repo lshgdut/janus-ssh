@@ -1,0 +1,600 @@
+//! The `profile` subcommand.
+//!
+//! Configuration commands: they never start a tunnel. When an engine is
+//! running they go through IPC; otherwise they operate on the JSON files
+//! through the same `ProfileService` the engine uses (spec §7.1).
+
+use crate::cli::command::ProfileCommand;
+use crate::cli::engine_link::{acquire_write_lock, EngineLink};
+use crate::cli::forwards::{parse_assignment, parse_forward_spec, Assignment};
+use crate::cli::output::{json_line, render_table};
+use crate::cli::resolve::resolve_target;
+use crate::cli::CliOutcome;
+use crate::domain::{Behavior, PortForward, Profile};
+use crate::error::AppError;
+use crate::ipc::lock::EngineLock;
+use crate::ipc::method as methods;
+use crate::persistence::atomic_json_store::AtomicJsonStore;
+use crate::persistence::profile_dao::{JsonProfileDAO, ProfileDAO};
+use crate::services::profile_service::ProfileService;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// How long to wait for the engine lock before falling back to IPC
+/// (spec §4.2).
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Run the `profile` subcommand.
+pub fn run(cmd: ProfileCommand) -> CliOutcome {
+    block_on(async move {
+        match cmd {
+            ProfileCommand::List { json } => list(json).await,
+            ProfileCommand::Show { target, json } => show(&target, json).await,
+            ProfileCommand::Add {
+                name,
+                host,
+                forward,
+                set,
+                json,
+            } => add(name, host, forward, set, json).await,
+            ProfileCommand::Edit {
+                target,
+                set,
+                add_forward,
+                remove_forward,
+                json,
+            } => edit(target, set, add_forward, remove_forward, json).await,
+            ProfileCommand::Rm { target, yes } => rm(target, yes).await,
+            ProfileCommand::Duplicate { target, json } => duplicate(target, json).await,
+        }
+    })
+}
+
+fn block_on<F: std::future::Future<Output = CliOutcome>>(fut: F) -> CliOutcome {
+    match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt.block_on(fut),
+        Err(e) => CliOutcome::error(&AppError::Io {
+            path: "<runtime>".into(),
+            reason: e.to_string(),
+        }),
+    }
+}
+
+/// Where a command reads and writes the profiles.
+enum Writer {
+    /// A running engine owns the data — every change goes through IPC.
+    Engine(EngineLink),
+    /// No engine — this process writes the files.
+    ///
+    /// The lock is held for as long as the writer lives, so no engine can
+    /// start (or write) while the change is in flight.
+    Offline {
+        /// Keeps the engine lock for as long as the writer lives.
+        _lock: EngineLock,
+        service: ProfileService,
+    },
+}
+
+impl Writer {
+    /// Prepare a writer for a mutating command.
+    ///
+    /// The chain of spec §4.2: probe the engine → if there is none, take the
+    /// engine lock → if the lock is held, an engine started in the meantime,
+    /// so probe again and go through IPC → if that fails too, the engine is
+    /// busy.
+    async fn acquire() -> Result<Writer, AppError> {
+        if let Some(link) = EngineLink::open_existing().await? {
+            return Ok(Writer::Engine(link));
+        }
+        match acquire_write_lock(WRITE_LOCK_TIMEOUT).await {
+            Ok(lock) => Ok(Writer::Offline {
+                _lock: lock,
+                service: offline_service().await?,
+            }),
+            Err(e) => match EngineLink::open_existing().await? {
+                // The engine came up while we waited for the lock — it is the
+                // only writer, so let it do the writing.
+                Some(link) => Ok(Writer::Engine(link)),
+                None => Err(e),
+            },
+        }
+    }
+
+    /// The profiles as the engine sees them.
+    async fn list(&mut self) -> Result<Vec<Profile>, AppError> {
+        match self {
+            Writer::Engine(link) => {
+                let value = link.call(methods::LIST_PROFILES, serde_json::json!({})).await?;
+                decode(value)
+            }
+            Writer::Offline { service, .. } => Ok(service.list().await),
+        }
+    }
+
+    /// Create a profile.
+    async fn create(
+        &mut self,
+        name: String,
+        ssh_host_alias: String,
+        forwards: Vec<PortForward>,
+        behavior: Behavior,
+    ) -> Result<Profile, AppError> {
+        match self {
+            Writer::Engine(link) => {
+                let value = link
+                    .call(
+                        methods::CREATE_PROFILE,
+                        serde_json::json!({
+                            "name": name,
+                            "ssh_host_alias": ssh_host_alias,
+                            "forwards": forwards,
+                            "behavior": behavior,
+                        }),
+                    )
+                    .await?;
+                decode(value)
+            }
+            Writer::Offline { service, .. } => {
+                service.create(name, ssh_host_alias, forwards, behavior).await
+            }
+        }
+    }
+
+    /// Replace a profile.
+    async fn update(&mut self, profile: Profile) -> Result<(), AppError> {
+        match self {
+            Writer::Engine(link) => {
+                link.call(
+                    methods::UPDATE_PROFILE,
+                    serde_json::json!({ "profile": profile }),
+                )
+                .await
+                .map(|_| ())
+            }
+            Writer::Offline { service, .. } => service.update(profile).await,
+        }
+    }
+
+    /// Delete a profile.
+    async fn delete(&mut self, id: Uuid) -> Result<(), AppError> {
+        match self {
+            Writer::Engine(link) => link
+                .call(methods::DELETE_PROFILE, serde_json::json!({ "id": id.to_string() }))
+                .await
+                .map(|_| ()),
+            Writer::Offline { service, .. } => {
+                // `ProfileService::delete` is a blind delete — it reports
+                // success even when nothing matched. Say so instead.
+                if service.get(&id).await.is_none() {
+                    return Err(AppError::ProfileNotFound { id: id.to_string() });
+                }
+                service.delete(&id).await
+            }
+        }
+    }
+
+    /// Duplicate a profile.
+    async fn duplicate(&mut self, id: Uuid) -> Result<Profile, AppError> {
+        match self {
+            Writer::Engine(link) => {
+                let value = link
+                    .call(
+                        methods::DUPLICATE_PROFILE,
+                        serde_json::json!({ "id": id.to_string() }),
+                    )
+                    .await?;
+                decode(value)
+            }
+            Writer::Offline { service, .. } => service.duplicate(&id).await,
+        }
+    }
+}
+
+/// The fields a `--set` assignment can write to.
+struct Editable {
+    name: String,
+    ssh_host_alias: String,
+    behavior: Behavior,
+}
+
+impl Editable {
+    /// The editable fields of a profile.
+    fn of(profile: &Profile) -> Self {
+        Self {
+            name: profile.name.clone(),
+            ssh_host_alias: profile.ssh_host_alias.clone(),
+            behavior: profile.behavior.clone(),
+        }
+    }
+
+    /// Write one assignment.
+    fn apply(&mut self, assignment: Assignment) {
+        match assignment {
+            Assignment::Name(v) => self.name = v,
+            Assignment::SshHostAlias(v) => self.ssh_host_alias = v,
+            Assignment::BehaviorEnabled(v) => self.behavior.enabled = v,
+            Assignment::BehaviorAutoReconnect(v) => self.behavior.auto_reconnect = v,
+            Assignment::BehaviorAutoStart(v) => self.behavior.auto_start = v,
+        }
+    }
+
+    /// Copy the fields back into a profile.
+    fn write_back(self, profile: &mut Profile) {
+        profile.name = self.name;
+        profile.ssh_host_alias = self.ssh_host_alias;
+        profile.behavior = self.behavior;
+    }
+}
+
+/// `profile list` — every profile, as a table.
+async fn list(json: bool) -> CliOutcome {
+    match load_profiles().await {
+        Ok(profiles) => CliOutcome::ok(if json {
+            crate::cli::profiles_json(&profiles)
+        } else {
+            crate::cli::profiles_table(&profiles)
+        }),
+        Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// `profile show <target>` — one profile in detail.
+async fn show(target: &str, json: bool) -> CliOutcome {
+    let profiles = match load_profiles().await {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    let profile = match find_profile(&profiles, target) {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    if json {
+        return CliOutcome::ok(json_line(
+            &serde_json::to_value(profile).unwrap_or(Value::Null),
+        ));
+    }
+    CliOutcome::ok(render_profile(profile))
+}
+
+/// `profile add` — create a profile.
+async fn add(
+    name: String,
+    host: String,
+    forward_specs: Vec<String>,
+    set: Vec<String>,
+    json: bool,
+) -> CliOutcome {
+    let mut forwards: Vec<PortForward> = Vec::new();
+    for spec in &forward_specs {
+        match parse_forward_spec(spec) {
+            Ok(f) => forwards.push(f),
+            Err(e) => return CliOutcome::usage_error(&e),
+        }
+    }
+
+    let mut editable = Editable {
+        name,
+        ssh_host_alias: host,
+        behavior: Behavior::default(),
+    };
+    // Every assignment is validated before anything is written — a typo in
+    // `--set` must not reach the engine.
+    for assignment in &set {
+        match parse_assignment(assignment) {
+            Ok(a) => editable.apply(a),
+            Err(e) => return CliOutcome::usage_error(&e),
+        }
+    }
+
+    let mut writer = match Writer::acquire().await {
+        Ok(w) => w,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    match writer
+        .create(
+            editable.name,
+            editable.ssh_host_alias,
+            forwards,
+            editable.behavior,
+        )
+        .await
+    {
+        Ok(profile) => profile_outcome(&profile, json, "created"),
+        Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// `profile edit <target>` — change a profile.
+async fn edit(
+    target: String,
+    set: Vec<String>,
+    add_forward: Vec<String>,
+    remove_forward: Vec<u16>,
+    json: bool,
+) -> CliOutcome {
+    if set.is_empty() && add_forward.is_empty() && remove_forward.is_empty() {
+        return CliOutcome::usage("nothing to change");
+    }
+
+    let mut new_forwards: Vec<PortForward> = Vec::new();
+    for spec in &add_forward {
+        match parse_forward_spec(spec) {
+            Ok(f) => new_forwards.push(f),
+            Err(e) => return CliOutcome::usage_error(&e),
+        }
+    }
+
+    // Every assignment is validated before anything is touched — a typo in
+    // `--set` must not make the CLI reach for the engine.
+    let mut assignments: Vec<Assignment> = Vec::new();
+    for assignment in &set {
+        match parse_assignment(assignment) {
+            Ok(a) => assignments.push(a),
+            Err(e) => return CliOutcome::usage_error(&e),
+        }
+    }
+
+    let mut writer = match Writer::acquire().await {
+        Ok(w) => w,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    let profiles = match writer.list().await {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    let mut profile = match find_profile(&profiles, &target) {
+        Ok(p) => p.clone(),
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    let mut editable = Editable::of(&profile);
+    for assignment in assignments {
+        editable.apply(assignment);
+    }
+    editable.write_back(&mut profile);
+
+    for port in &remove_forward {
+        let before = profile.forwards.len();
+        profile.forwards.retain(|f| f.local_port != *port);
+        if profile.forwards.len() == before {
+            return CliOutcome::usage(format!("no forward with local port {port}"));
+        }
+    }
+    profile.forwards.extend(new_forwards);
+
+    match writer.update(profile.clone()).await {
+        Ok(()) => profile_outcome(&profile, json, "updated"),
+        Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// `profile rm <target>` — delete a profile.
+async fn rm(target: String, yes: bool) -> CliOutcome {
+    // Confirmation policy (spec §6.4):
+    // - `--yes` → delete straight away
+    // - no `--yes` and stdin is a TTY → ask, defaulting to No
+    // - no `--yes` and stdin is not a TTY → usage error
+    if !yes {
+        match confirm_deletion(&target) {
+            Ok(true) => {}
+            Ok(false) => return CliOutcome::usage("aborted"),
+            Err(e) => return CliOutcome::usage_error(&e),
+        }
+    }
+
+    let mut writer = match Writer::acquire().await {
+        Ok(w) => w,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    let profiles = match writer.list().await {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    let profile = match find_profile(&profiles, &target) {
+        Ok(p) => p.clone(),
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    match writer.delete(profile.id).await {
+        Ok(()) => CliOutcome::ok(format!("deleted {}\n", profile.name)),
+        Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// `profile duplicate <target>` — copy a profile.
+async fn duplicate(target: String, json: bool) -> CliOutcome {
+    let mut writer = match Writer::acquire().await {
+        Ok(w) => w,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    let profiles = match writer.list().await {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    let profile = match find_profile(&profiles, &target) {
+        Ok(p) => p.clone(),
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    match writer.duplicate(profile.id).await {
+        Ok(copy) => profile_outcome(&copy, json, "created"),
+        Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// Print a profile — as JSON, or as a summary line.
+fn profile_outcome(profile: &Profile, json: bool, verb: &str) -> CliOutcome {
+    if json {
+        CliOutcome::ok(json_line(
+            &serde_json::to_value(profile).unwrap_or(Value::Null),
+        ))
+    } else {
+        CliOutcome::ok(format!("{verb} {}\n", profile.name))
+    }
+}
+
+/// Resolve `target` to a profile in `profiles`.
+fn find_profile<'a>(profiles: &'a [Profile], target: &str) -> Result<&'a Profile, AppError> {
+    let id = resolve_target(profiles, target)?;
+    profiles
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| AppError::ProfileNotFound {
+            id: id.to_string(),
+        })
+}
+
+/// Render one profile for a human reader.
+fn render_profile(profile: &Profile) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("name: {}\n", profile.name));
+    out.push_str(&format!("host: {}\n", profile.ssh_host_alias));
+    out.push_str(&format!("id: {}\n", profile.id));
+    out.push_str(&format!("enabled: {}\n", profile.behavior.enabled));
+    out.push_str(&format!(
+        "auto_reconnect: {}\n",
+        profile.behavior.auto_reconnect
+    ));
+    out.push_str(&format!("auto_start: {}\n", profile.behavior.auto_start));
+    out.push_str(&format!("created_at: {}\n", profile.created_at.to_rfc3339()));
+    out.push_str(&format!("updated_at: {}\n", profile.updated_at.to_rfc3339()));
+    out.push('\n');
+
+    let rows: Vec<Vec<String>> = profile
+        .forwards
+        .iter()
+        .map(|f| {
+            vec![
+                f.local_host.clone(),
+                f.local_port.to_string(),
+                f.remote_host.clone(),
+                f.remote_port.to_string(),
+                f.label.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    out.push_str(&render_table(
+        &["LOCAL", "LPORT", "REMOTE", "RPORT", "LABEL"],
+        &rows,
+    ));
+    out
+}
+
+/// Load the profiles — from the engine when one is running, from disk
+/// otherwise.
+async fn load_profiles() -> Result<Vec<Profile>, AppError> {
+    match EngineLink::open_existing().await? {
+        Some(mut link) => {
+            let value = link.call(methods::LIST_PROFILES, serde_json::json!({})).await?;
+            decode(value)
+        }
+        None => load_profiles_from_disk().await,
+    }
+}
+
+/// Load the profiles straight from disk (no engine running).
+async fn load_profiles_from_disk() -> Result<Vec<Profile>, AppError> {
+    let dir = crate::app_paths::app_data_dir();
+    let store = AtomicJsonStore::new(&dir).await?;
+    JsonProfileDAO::new(store).load_all().await
+}
+
+/// A `ProfileService` over the on-disk DAO.
+///
+/// The offline path reuses the engine's own service — same validation, same
+/// name check, same DAO with its atomic writes and backups (spec §4.4).
+async fn offline_service() -> Result<ProfileService, AppError> {
+    let dir = crate::app_paths::app_data_dir();
+    let store = AtomicJsonStore::new(&dir).await?;
+    let dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store));
+    let profiles = dao.load_all().await?;
+    Ok(ProfileService::new(dao, profiles))
+}
+
+/// Ask the user to confirm the deletion.
+///
+/// `Ok(true)` — confirmed. `Ok(false)` — declined. `Err` — there was nobody
+/// to ask, so the caller reports the missing `--yes` as a usage error.
+fn confirm_deletion(target: &str) -> Result<bool, AppError> {
+    use std::io::{IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() {
+        return decide(None, false);
+    }
+
+    eprint!("delete profile \"{target}\"? [y/N] ");
+    let _ = std::io::stderr().flush();
+
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return Ok(false);
+    }
+    decide(Some(&answer), true)
+}
+
+/// The confirmation policy of `profile rm` (spec §6.4).
+///
+/// `Ok(true)` — delete it. `Ok(false)` — the user declined. `Err` — there is
+/// nobody to ask (stdin is not a terminal), so the caller reports the
+/// missing `--yes` as a usage error.
+///
+/// Split out from the prompt so the policy can be tested without a terminal.
+fn decide(answer: Option<&str>, is_terminal: bool) -> Result<bool, AppError> {
+    if !is_terminal {
+        return Err(crate::cli::usage("refusing to delete without --yes"));
+    }
+    // The prompt defaults to No: only an explicit "y"/"yes" confirms.
+    Ok(matches!(
+        answer.map(|a| a.trim().to_ascii_lowercase()),
+        Some(a) if a == "y" || a == "yes"
+    ))
+}
+
+/// Decode a value the engine sent.
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, AppError> {
+    serde_json::from_value(value).map_err(|e| AppError::Decode {
+        path: "<ipc>".into(),
+        reason: e.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::exit_code_for;
+
+    #[test]
+    fn without_a_terminal_there_is_nobody_to_ask() {
+        // stdin is not a terminal — the caller has to report the missing
+        // `--yes` as a usage error.
+        let err = decide(None, false).unwrap_err();
+        assert_eq!(exit_code_for(&err), 2);
+        assert!(err.to_string().contains("--yes"), "got: {err}");
+    }
+
+    #[test]
+    fn the_prompt_defaults_to_no() {
+        for answer in ["", "\n", "n", "no", "yep", "sure"] {
+            assert!(
+                !decide(Some(answer), true).unwrap(),
+                "{answer:?} must not confirm the deletion"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_yes_confirms() {
+        for answer in ["y", "Y", "yes", "YES", " yes \n"] {
+            assert!(
+                decide(Some(answer), true).unwrap(),
+                "{answer:?} must confirm the deletion"
+            );
+        }
+    }
+}

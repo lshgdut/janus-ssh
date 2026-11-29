@@ -9,13 +9,23 @@
 //! `argv[1]`, so the CLI path must compile with `--no-default-features`.
 
 pub mod command;
+pub mod engine_link;
+pub mod forwards;
 pub mod output;
+pub mod profile;
 pub mod resolve;
 
 use crate::domain::Profile;
 use crate::error::AppError;
 use clap::Parser;
 use serde_json::Value;
+
+/// The kind a usage error carries when it never reached the `AppError` layer.
+///
+/// The `--json` error object always has a `kind` (spec §6.6). A usage error
+/// the CLI raises itself — "nothing to change", "refusing to delete without
+/// --yes" — has no `AppError` variant behind it, so it gets this one.
+pub const USAGE_ERROR_KIND: &str = "UsageError";
 
 /// The result of a CLI invocation.
 ///
@@ -26,46 +36,106 @@ pub struct CliOutcome {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
-    /// The error's discriminator — the `AppError` variant name for runtime
-    /// errors, so `--json` consumers can branch on it (spec §6.6).
+    /// The error's discriminator — the `AppError` variant name for a runtime
+    /// error, [`USAGE_ERROR_KIND`] for a usage error the CLI raised itself.
     ///
-    /// `None` for successes and usage errors.
+    /// `None` for successes.
     pub kind: Option<String>,
+    /// The raw error message — without the `error: ` prefix.
+    ///
+    /// Carried next to [`CliOutcome::stderr`] so the JSON renderer can use
+    /// the message as it is, instead of reverse-engineering it from the
+    /// formatted text.
+    pub message: Option<String>,
 }
 
 impl CliOutcome {
+    /// A successful invocation — exit code 0.
     pub fn ok(stdout: String) -> Self {
         Self {
             exit_code: 0,
             stdout,
             stderr: String::new(),
             kind: None,
+            message: None,
         }
     }
 
-    /// Runtime error — exit code 1.
+    /// A failure carrying an [`AppError`].
     ///
-    /// The error's kind rides along in [`CliOutcome::kind`]; the caller does
-    /// not have to re-derive it from the message.
+    /// The exit code follows the error (see [`exit_code_for`]): 2 for the
+    /// variants that mean "the user has to change the invocation", 1 for
+    /// everything else. The caller never has to look at the message.
     pub fn error(err: &AppError) -> Self {
-        let message = err.to_string();
-        Self {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: format!("error: {message}\n"),
-            kind: Some(err.kind()),
-        }
+        Self::failed(exit_code_for(err), Some(err.kind()), message_of(err))
     }
 
-    /// Usage error — exit code 2.
+    /// A usage error carrying an [`AppError`] — always exit code 2.
+    ///
+    /// Use it for the errors that are *always* the user's mistake: a
+    /// malformed `--forward` spec, an unknown `--set` key.
+    pub fn usage_error(err: &AppError) -> Self {
+        Self::failed(2, Some(err.kind()), message_of(err))
+    }
+
+    /// A usage error with a plain message — exit code 2.
     pub fn usage(message: impl Into<String>) -> Self {
-        let message = message.into();
+        Self::failed(2, Some(USAGE_ERROR_KIND.to_string()), message.into())
+    }
+
+    fn failed(exit_code: i32, kind: Option<String>, message: String) -> Self {
         Self {
-            exit_code: 2,
+            exit_code,
             stdout: String::new(),
             stderr: format!("error: {message}\n"),
-            kind: None,
+            kind,
+            message: Some(message),
         }
+    }
+}
+
+/// A usage error — the user has to change the invocation.
+///
+/// Carried as [`AppError::Validation`] so it stays inside the backend's one
+/// error type; [`exit_code_for`] maps it to exit code 2.
+pub fn usage(message: impl Into<String>) -> AppError {
+    AppError::Validation {
+        issues: vec![message.into()],
+    }
+}
+
+/// The exit code an error implies.
+///
+/// 2 — the user has to change the invocation. 1 — the invocation was fine but
+/// the operation failed.
+///
+/// The classification is keyed on the *variant*, never on the message text,
+/// and it lives in the CLI layer because exit codes are a CLI concept.
+pub fn exit_code_for(err: &AppError) -> i32 {
+    match err {
+        // A name that matches several profiles: the user has to say which
+        // one they meant (spec §6.1).
+        AppError::AmbiguousProfileName { .. } => 2,
+        // A rejected value is a malformed argument (spec §6.3).
+        AppError::Validation { .. } => 2,
+        // A peer error keeps the peer's own classification.
+        AppError::Remote {
+            detail: Some(detail), ..
+        } => exit_code_for(detail),
+        _ => 1,
+    }
+}
+
+/// The human-readable message for an error.
+fn message_of(err: &AppError) -> String {
+    match err {
+        // The derived `Display` prints the issues in `Debug` form
+        // (`["a", "b"]`) — unreadable in a terminal.
+        AppError::Validation { issues } => issues.join("; "),
+        // "remote error: " is noise — the peer's message is the interesting
+        // part.
+        AppError::Remote { message, .. } => message.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -100,6 +170,7 @@ pub fn run(argv: Vec<String>) -> CliOutcome {
                     stdout: String::new(),
                     stderr: text,
                     kind: None,
+                    message: None,
                 }
             } else {
                 CliOutcome {
@@ -107,6 +178,7 @@ pub fn run(argv: Vec<String>) -> CliOutcome {
                     stdout: text,
                     stderr: String::new(),
                     kind: None,
+                    message: None,
                 }
             };
         }
@@ -114,17 +186,24 @@ pub fn run(argv: Vec<String>) -> CliOutcome {
 
     let json = wants_json(&cli.command);
 
-    // Task 8+ replaces this placeholder with the real dispatch, one command
-    // group at a time.
     let mut outcome = match cli.command {
+        command::Command::Profile { cmd } => crate::cli::profile::run(cmd),
         _ => CliOutcome::usage("not implemented yet"),
     };
 
-    // With `--json`, runtime errors are rendered as JSON on stderr so scripts
-    // can parse them the same way they parse the success payload.
-    // Usage errors (exit 2) keep clap's plain-text help.
-    if json && outcome.exit_code == 1 {
-        outcome.stderr = json_error(&outcome.stderr, outcome.kind.as_deref());
+    // With `--json`, errors are rendered as JSON on stderr so scripts can
+    // parse them the same way they parse the success payload. That covers
+    // runtime errors *and* semantic usage errors — the outcome carries the
+    // message and the discriminator, so nothing has to be re-derived from
+    // the formatted text.
+    //
+    // Clap's own parse errors keep their plain-text help: they carry the
+    // usage message, which is more useful than a JSON blob — and the CLI
+    // cannot know whether `--json` was asked for when parsing failed.
+    if json {
+        if let Some(message) = outcome.message.clone() {
+            outcome.stderr = json_error(outcome.kind.as_deref(), &message);
+        }
     }
     outcome
 }
@@ -162,13 +241,11 @@ fn wants_json(cmd: &command::Command) -> bool {
     }
 }
 
-/// Re-render a plain-text error as a JSON object on stderr.
+/// Re-render an error as a JSON object on stderr.
 ///
-/// `kind` is the error's discriminator — the `AppError` variant name. It is
-/// carried by the outcome, not re-derived from the message: a script has to
-/// be able to branch on it without parsing prose.
-fn json_error(stderr: &str, kind: Option<&str>) -> String {
-    let message = stderr.trim_start_matches("error: ").trim();
+/// The message and the discriminator come straight off the outcome — they
+/// are never re-derived from the formatted stderr text.
+fn json_error(kind: Option<&str>, message: &str) -> String {
     let value = serde_json::json!({
         "error": { "kind": kind.unwrap_or("Error"), "message": message }
     });
@@ -332,17 +409,61 @@ mod tests {
     }
 
     #[test]
-    fn successes_and_usage_errors_have_no_kind() {
+    fn successes_have_no_kind_and_usage_errors_carry_their_own() {
         assert_eq!(CliOutcome::ok("hi".into()).kind, None);
-        assert_eq!(CliOutcome::usage("nope").kind, None);
+        assert_eq!(
+            CliOutcome::usage("nope").kind.as_deref(),
+            Some(USAGE_ERROR_KIND)
+        );
+        assert_eq!(CliOutcome::usage("nope").exit_code, 2);
+    }
+
+    #[test]
+    fn an_ambiguous_name_is_a_usage_error_not_a_runtime_error() {
+        // The whole point of the variant: the user has to say which profile
+        // they meant, so it exits 2 — not 1.
+        let outcome = CliOutcome::error(&AppError::AmbiguousProfileName {
+            name: "twin".into(),
+            candidates: "twin, twin".into(),
+        });
+        assert_eq!(outcome.exit_code, 2);
+        assert_eq!(outcome.kind.as_deref(), Some("AmbiguousProfileName"));
+    }
+
+    #[test]
+    fn a_rejected_value_is_a_usage_error() {
+        let outcome = CliOutcome::error(&AppError::Validation {
+            issues: vec!["invalid port: 0".into()],
+        });
+        assert_eq!(outcome.exit_code, 2);
+        assert_eq!(outcome.kind.as_deref(), Some("Validation"));
+        // The issues are joined — the derived `Display` would print them in
+        // `Debug` form.
+        assert_eq!(outcome.stderr, "error: invalid port: 0\n");
     }
 
     #[test]
     fn the_json_error_carries_the_kind_and_the_message() {
         let outcome = CliOutcome::error(&AppError::ProfileNotFound { id: "abc".into() });
-        let rendered = json_error(&outcome.stderr, outcome.kind.as_deref());
+        let rendered = json_error(
+            outcome.kind.as_deref(),
+            outcome.message.as_deref().expect("a message"),
+        );
         let parsed: Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["error"]["kind"], "ProfileNotFound");
         assert_eq!(parsed["error"]["message"], "profile not found: abc");
+    }
+
+    #[test]
+    fn the_json_error_does_not_strip_a_prefix_from_the_message() {
+        // The message is carried as it is — the renderer must not strip a
+        // repeated "error: " prefix off it.
+        let outcome = CliOutcome::usage("error: already prefixed");
+        let rendered = json_error(
+            outcome.kind.as_deref(),
+            outcome.message.as_deref().expect("a message"),
+        );
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["error"]["message"], "error: already prefixed");
     }
 }
