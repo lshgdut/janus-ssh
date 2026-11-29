@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod ipc;
 pub mod persistence;
 pub mod schema_version;
 pub mod services;
