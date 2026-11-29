@@ -1,0 +1,344 @@
+//! The `daemon` subcommand and the headless engine daemon.
+//!
+//! The daemon is the same binary in `serve` mode: no window, but the very
+//! same engine the GUI drives. It is what `janus-ssh tunnel start` starts
+//! when nobody owns the engine yet (spec §4.3).
+
+use crate::cli::command::DaemonCommand;
+use crate::cli::engine_link::EngineLink;
+use crate::cli::output::json_line;
+use crate::cli::{block_on, CliOutcome};
+use crate::error::AppError;
+use crate::ipc::method as methods;
+use crate::ipc::role;
+use serde_json::Value;
+use std::time::Duration;
+
+/// Run the `daemon` subcommand.
+///
+/// Builds a tokio runtime of its own — see [`crate::cli::run`]: this must
+/// not be called from inside another runtime.
+pub fn run(cmd: DaemonCommand) -> CliOutcome {
+    block_on(async move {
+        match cmd {
+            DaemonCommand::Status { json } => status(json).await,
+            DaemonCommand::Stop => stop().await,
+        }
+    })
+}
+
+/// Run the headless engine daemon.
+///
+/// The daemon needs the socket transport, which only exists on Unix.
+#[cfg(unix)]
+pub fn serve(idle_timeout_secs: u64) -> CliOutcome {
+    runtime::serve(idle_timeout_secs)
+}
+
+/// There is no transport to serve on this platform yet (spec §5.1).
+#[cfg(not(unix))]
+pub fn serve(_idle_timeout_secs: u64) -> CliOutcome {
+    CliOutcome::error(&AppError::EngineUnreachable {
+        reason: "this platform has no IPC transport".into(),
+    })
+}
+
+/// `daemon status` — is an engine running, and which one?
+async fn status(json: bool) -> CliOutcome {
+    match EngineLink::open_existing().await {
+        Ok(Some(link)) => {
+            // The handshake already carries what is being asked for: who
+            // owns the engine, which process that is, and since when.
+            let info = link.client.info().clone();
+            if json {
+                CliOutcome::ok(json_line(&serde_json::to_value(&info).unwrap_or(Value::Null)))
+            } else {
+                CliOutcome::ok(format!(
+                    "engine running: pid {}, role {}, since {}\n",
+                    info.pid,
+                    info.role,
+                    info.started_at.to_rfc3339()
+                ))
+            }
+        }
+        Ok(None) => {
+            if json {
+                CliOutcome::ok(json_line(&serde_json::json!({ "running": false })))
+            } else {
+                CliOutcome::ok("engine not running\n".to_string())
+            }
+        }
+        Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// `daemon stop` — ask the engine to shut down.
+async fn stop() -> CliOutcome {
+    let mut link = match EngineLink::open_existing().await {
+        Ok(Some(link)) => link,
+        Ok(None) => return CliOutcome::ok("engine not running\n".to_string()),
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    // `engine_shutdown` stops the engine's tunnels and closes its accept
+    // loop. The daemon then removes its own registration and its socket
+    // and exits by itself — we do **not** kill it: the cleanup it does on
+    // the way out is what keeps a stale registration from outliving it
+    // (spec §4.3).
+    let _ = link
+        .call(methods::ENGINE_SHUTDOWN, serde_json::json!({}))
+        .await;
+
+    if wait_for_exit(SHUTDOWN_GRACE).await {
+        return CliOutcome::ok("engine stopped\n".to_string());
+    }
+
+    // It is still there. Ask it to terminate — over a connection we just
+    // made, so the pid is certainly the engine's and cannot be a recycled
+    // one.
+    match EngineLink::open_existing().await {
+        Ok(Some(fresh)) => {
+            // Only a **daemon** may be terminated. The GUI owns the engine
+            // the user is working in, and killing it would take their
+            // tunnels down with it (spec §4.2).
+            if fresh.endpoint.role != role::DAEMON {
+                return CliOutcome::error(&AppError::Io {
+                    path: "<daemon>".into(),
+                    reason: "the running engine is the GUI, not a daemon — refusing to stop it"
+                        .into(),
+                });
+            }
+            terminate(fresh.endpoint.pid);
+            if wait_for_exit(SHUTDOWN_GRACE).await {
+                return CliOutcome::ok("engine stopped\n".to_string());
+            }
+            CliOutcome::error(&AppError::Io {
+                path: "<daemon>".into(),
+                reason: "the engine did not shut down".into(),
+            })
+        }
+        // It is gone after all — or beyond our reach. Either way there is
+        // nothing left to signal.
+        Ok(None) => CliOutcome::ok("engine stopped\n".to_string()),
+        Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// Wait up to `timeout` for the engine to go away.
+///
+/// `false` when it is still there — or when we cannot tell, which is
+/// treated the same way: a process we cannot see is not one we signal.
+async fn wait_for_exit(timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match EngineLink::open_existing().await {
+            Ok(None) => return true,
+            Ok(Some(_)) => {}
+            Err(_) => return false,
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(SHUTDOWN_POLL_INTERVAL).await;
+    }
+}
+
+/// Ask a process to terminate.
+///
+/// The daemon's own signal handler stops its tunnels and lets it clean up
+/// after itself — the same path a `SIGTERM` from a terminal takes.
+#[cfg(unix)]
+fn terminate(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: `kill` with `SIGTERM` on a pid we own (or that has already
+    // exited) is safe; the worst case is `ESRCH`.
+    unsafe {
+        crate::ssh::ssh_process_manager::libc_kill(pid as i32, 15);
+    }
+}
+
+/// Nothing to signal on this platform.
+#[cfg(not(unix))]
+fn terminate(_pid: u32) {}
+
+/// How long to wait for the engine to go away after a shutdown request.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// How often to look while waiting for the engine to go away.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The daemon itself.
+///
+/// Unix only: it serves the engine over a Unix domain socket, and that
+/// transport does not exist elsewhere yet (spec §5.1).
+#[cfg(unix)]
+mod runtime {
+    use super::*;
+    use crate::app_paths;
+    use crate::domain::{Tunnel, TunnelState};
+    use crate::engine;
+    use crate::ipc::endpoint::{Endpoint, ENDPOINT_VERSION};
+    use crate::ipc::lock::EngineLock;
+    use crate::ipc::role;
+    use crate::ipc::server::{bind_unix, generate_token, ServerContext};
+    use crate::services::services_container::ServicesContainer;
+    use std::sync::Arc;
+    use tokio::sync::watch;
+
+    /// Run the daemon in the foreground.
+    ///
+    /// The CLI starts it detached, so "foreground" only means "this
+    /// process *is* the daemon" — there is no supervisor to go back to.
+    pub(super) fn serve(idle_timeout_secs: u64) -> CliOutcome {
+        crate::cli::block_on(async move {
+            match serve_inner(idle_timeout_secs).await {
+                Ok(()) => CliOutcome::ok(String::new()),
+                Err(e) => CliOutcome::error(&e),
+            }
+        })
+    }
+
+    /// The daemon's main loop.
+    async fn serve_inner(idle_timeout_secs: u64) -> Result<(), AppError> {
+        let data_dir = app_paths::app_data_dir();
+        let run_dir = app_paths::run_dir();
+
+        // Only one engine owner at a time. The lock is held for the
+        // daemon's whole lifetime — including the cleanup below — so a
+        // second daemon cannot take over while this one is still shutting
+        // down (spec §4.2).
+        let _lock = EngineLock::try_acquire(&run_dir).map_err(|e| match e {
+            // The lock's own wording is a file path; the user wants to
+            // know that an engine is already running (spec §8).
+            AppError::LockUnavailable { .. } => AppError::LockUnavailable {
+                resource: "engine busy — another janus-ssh engine is running".to_string(),
+            },
+            other => other,
+        })?;
+
+        let services = Arc::new(engine::bootstrap(&data_dir).await?);
+
+        let sock_path = run_dir.join("engine.sock");
+        let listener = bind_unix(&sock_path)?;
+
+        let token = generate_token();
+        // The registration is written *after* the socket is bound: a client
+        // that sees the file can connect right away, and the file is
+        // written atomically — a reader never sees half of it (spec §4.3).
+        Endpoint {
+            version: ENDPOINT_VERSION,
+            pid: std::process::id(),
+            role: role::DAEMON.into(),
+            transport: "unix".into(),
+            addr: sock_path.display().to_string(),
+            token: token.clone(),
+            started_at: chrono::Utc::now(),
+        }
+        .write(&run_dir)?;
+
+        let ctx = Arc::new(ServerContext {
+            engine: services.clone(),
+            role: role::DAEMON.into(),
+            started_at: chrono::Utc::now(),
+            token,
+            on_mutated: None,
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        spawn_idle_watchdog(
+            services.clone(),
+            shutdown_tx.clone(),
+            Duration::from_secs(idle_timeout_secs),
+        );
+        spawn_signal_watchdog(shutdown_tx.clone());
+
+        crate::ipc::server::serve(listener, ctx, shutdown_rx).await;
+
+        // Clean up — the lock is still held, so no other daemon can have
+        // taken over yet. Leaving the registration behind would make the
+        // next client believe an engine is running.
+        let _ = services.tunnel_service.stop_all().await;
+        let _ = Endpoint::remove(&run_dir);
+        let _ = std::fs::remove_file(&sock_path);
+        Ok(())
+    }
+
+    /// Exit when nothing is running any more.
+    ///
+    /// A daemon that lingers after the work is done is a leak: the point
+    /// of the idle timeout is that `start` + `stop` does not leave a
+    /// background process behind (spec §4.3).
+    fn spawn_idle_watchdog(
+        services: Arc<ServicesContainer>,
+        shutdown_tx: watch::Sender<bool>,
+        idle_timeout: Duration,
+    ) {
+        // Zero means "never exit on idle" — the caller wants a daemon that
+        // stays until it is told to stop.
+        if idle_timeout.is_zero() {
+            return;
+        }
+        tokio::spawn(async move {
+            let mut idle_since = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                let tunnels = services.tunnel_service.list().await;
+                if tunnels.iter().any(is_active) {
+                    idle_since = std::time::Instant::now();
+                } else if idle_since.elapsed() >= idle_timeout {
+                    let _ = shutdown_tx.send(true);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Is this tunnel one the daemon is actively supervising?
+    ///
+    /// A tunnel that failed (`Error`) or that the user stopped (`Stopping`,
+    /// `Stopped`) is not: its ssh process is gone, or on its way out. Only a
+    /// live one keeps the daemon busy.
+    fn is_active(tunnel: &Tunnel) -> bool {
+        matches!(
+            tunnel.state,
+            TunnelState::Starting | TunnelState::Running | TunnelState::Reconnecting
+        )
+    }
+
+    /// Stop the tunnels and exit when the process is asked to terminate.
+    fn spawn_signal_watchdog(shutdown_tx: watch::Sender<bool>) {
+        tokio::spawn(async move {
+            wait_for_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    /// Wait for `SIGTERM` or `SIGINT`.
+    async fn wait_for_signal() {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut terminate_signal = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot listen for SIGTERM");
+                return;
+            }
+        };
+        let mut interrupt_signal = match signal(SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot listen for SIGINT");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = terminate_signal.recv() => {}
+            _ = interrupt_signal.recv() => {}
+        }
+    }
+
+    /// How often the idle watchdog looks at the tunnels.
+    const POLL_INTERVAL: Duration = Duration::from_millis(1000);
+}

@@ -26,6 +26,25 @@ pub enum AppError {
     #[error("local port {port} is used by another profile")]
     CrossProfileLocalPortConflict { port: u16, owner_profile_id: String },
 
+    /// The profile is disabled — `behavior.enabled` is false.
+    ///
+    /// The engine skips a disabled profile *silently*, so the CLI has to
+    /// raise this itself: reporting "started" for a tunnel that was never
+    /// started would be a lie (spec §7.2).
+    #[error("profile \"{name}\" is disabled")]
+    ProfileDisabled { name: String },
+
+    /// The tunnel is already running.
+    ///
+    /// Starting it a second time would orphan the first ssh process: the
+    /// engine bumps its generation counter, and the first observation task
+    /// then drops every event from the original process — the ssh process
+    /// outlives its supervision (spec §7.2, risk R8).
+    ///
+    /// `pid` is the ssh process's pid. A running tunnel always has one.
+    #[error("profile \"{name}\" is already running (pid {pid})")]
+    ProfileAlreadyRunning { name: String, pid: i32 },
+
     #[error("SSH host '{alias}' not in ~/.ssh/config")]
     SshHostUnknown { alias: String },
 
@@ -141,6 +160,13 @@ pub enum AppError {
     /// alive.
     #[error("the engine is not listening on {path}: {reason}")]
     EngineNotListening { path: String, reason: String },
+
+    /// The headless daemon could not be started.
+    ///
+    /// The CLI starts a daemon when a tunnel command needs an engine and
+    /// nobody owns one (spec §4.3). This says why that did not work out.
+    #[error("failed to start engine daemon ({reason})")]
+    EngineSpawnFailed { reason: String },
 
     // Validation
     #[error("Validation failed: {issues:?}")]
