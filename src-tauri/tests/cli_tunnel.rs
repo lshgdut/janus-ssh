@@ -297,21 +297,22 @@ fn a_live_ssh_process_blocks_a_second_start() {
     std::env::remove_var("JANUS_DATA_DIR");
 }
 
-/// A **dead** ssh process must not block a start.
+/// Without an engine the **PID registry** is the authority.
 ///
-/// The engine's tunnel state can lag behind reality — its observation task
-/// only learns that the ssh process died if the process manager reports
-/// the exit — and a start must not be blocked by a pid that no longer
-/// exists.
+/// The registry is what the last engine left behind, and the engine clears
+/// an entry when the ssh process goes away. The offline view has exactly
+/// one source of truth, so the CLI does not second-guess it by asking the
+/// kernel whether the recorded pid is still alive: a pid that has been
+/// recycled belongs to somebody else's process by then, and
+/// `kill(pid, 0)` would say "alive" for it — a start refused for a
+/// process that is not ours, and refused for good.
 ///
-/// The liveness check itself is a unit test in `posix.rs`. Here the whole
-/// CLI walks through it: the command has to get **past** the "already
-/// running" guard and reach the engine. The engine is a stub — a script
-/// that writes a marker file and exits — so the test never re-executes
-/// the test binary and never starts a real daemon.
+/// So a stale entry blocks the start as well. That is the price of one
+/// definition of "is it running": the registry says yes, and the CLI
+/// believes it.
 #[cfg(unix)]
 #[test]
-fn a_dead_ssh_process_does_not_block_a_start() {
+fn a_registry_entry_blocks_a_start_when_there_is_no_engine() {
     let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("JANUS_DATA_DIR", dir.path());
@@ -330,7 +331,7 @@ fn a_dead_ssh_process_does_not_block_a_start() {
     let written: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let profile_id = written["profiles"][0]["id"].as_str().unwrap().to_string();
 
-    // A pid that is certainly not running.
+    // A pid that is certainly not running — the entry is stale.
     let mut dead = std::process::Command::new("true").spawn().unwrap();
     let pid = dead.id() as i32;
     dead.wait().unwrap();
@@ -347,25 +348,27 @@ fn a_dead_ssh_process_does_not_block_a_start() {
     )
     .unwrap();
 
-    // The stub the CLI starts instead of a real daemon: it says it was
-    // started and leaves.
+    // The stub the CLI would start instead of a real daemon — the command
+    // must not even reach it.
     let (stub, marker) = daemon_stub(dir.path());
     std::env::set_var("JANUS_SSH_DAEMON_BIN", &stub);
 
     let start = run_argv(&["tunnel", "start", "demo"]);
 
-    // The positive result: the command got **past** the guard and reached
-    // the engine — it failed there, not at the "already running" check.
-    assert_eq!(
-        start.kind.as_deref(),
-        Some("EngineSpawnFailed"),
-        "the start reached the engine: stderr: {}",
+    assert_eq!(start.exit_code, 1, "stderr: {}", start.stderr);
+    assert_eq!(start.kind.as_deref(), Some("ProfileAlreadyRunning"));
+    assert!(
+        start
+            .stderr
+            .contains(&format!("is already running (pid {pid})")),
+        "stderr: {}",
         start.stderr
     );
     assert!(
-        marker.exists(),
-        "the stub daemon was started — the guard did not block the command"
+        !marker.exists(),
+        "the command was refused before the engine was reached"
     );
+    assert_no_engine(dir.path());
 
     std::env::remove_var("JANUS_SSH_DAEMON_BIN");
     std::env::remove_var("JANUS_DATA_DIR");
@@ -425,7 +428,11 @@ fn stopping_everything_counts_a_tunnel_that_is_waiting_for_its_retry() {
     assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
 
     let start = run_argv(&["tunnel", "start", "doomed"]);
-    assert_eq!(start.exit_code, 0, "stderr: {}", start.stderr);
+    // The ssh process dies at once — the start says so instead of
+    // claiming a tunnel that is not running.
+    assert_eq!(start.exit_code, 1, "stdout: {}", start.stdout);
+    assert_eq!(start.kind.as_deref(), Some("TunnelStartFailed"));
+    assert!(start.stderr.contains("ssh exited"), "stderr: {}", start.stderr);
 
     // The ssh process dies at once — the tunnel waits for its retry.
     // (Waiting for the state, not guessing a sleep: the shell script
@@ -464,3 +471,105 @@ fn stopping_everything_counts_a_tunnel_that_is_waiting_for_its_retry() {
     engine.stop();
 }
 
+/// A start whose ssh **dies at once** reports the failure.
+///
+/// `ssh -N -T` exits as soon as it cannot do its job: the local port is
+/// taken, the host refuses the key, the binary is broken. The engine
+/// watches the process go and records why; the CLI has to report it.
+/// "started" for a tunnel that is not running is a lie a script would
+/// believe (spec §8).
+#[cfg(unix)]
+#[test]
+fn a_start_whose_ssh_dies_at_once_reports_the_failure() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let engine = support::Engine::start();
+    std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
+
+    // A fake ssh that dies at once.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-ssh-dies");
+    std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::set_var("JANUS_SSH_BIN", &script);
+
+    let add = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "doomed",
+        "--host",
+        "localhost",
+    ]);
+    assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
+
+    let start = run_argv(&["tunnel", "start", "doomed"]);
+    assert_eq!(start.exit_code, 1, "stdout: {}", start.stdout);
+    assert_eq!(start.kind.as_deref(), Some("TunnelStartFailed"));
+    // The reason is the engine's own wording — the user needs to see it.
+    assert!(
+        start.stderr.contains("ssh exited"),
+        "the ssh failure is reported: stderr: {}",
+        start.stderr
+    );
+
+    std::env::remove_var("JANUS_SSH_BIN");
+    std::env::remove_var("JANUS_DATA_DIR");
+    engine.stop();
+}
+
+/// A start whose ssh **stays up** succeeds.
+///
+/// The counterpart of the test above: the CLI waits for the verdict, and
+/// a tunnel that is up is reported as started.
+#[cfg(unix)]
+#[test]
+fn a_start_whose_ssh_stays_up_reports_success() {
+    let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    let engine = support::Engine::start();
+    std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
+
+    // A fake ssh that stays up.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-ssh-sleeps");
+    std::fs::write(&script, "#!/bin/sh\nsleep 300\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::set_var("JANUS_SSH_BIN", &script);
+
+    let add = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "demo",
+        "--host",
+        "localhost",
+    ]);
+    assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
+
+    let start = run_argv(&["tunnel", "start", "demo"]);
+    assert_eq!(start.exit_code, 0, "stderr: {}", start.stderr);
+    assert!(
+        start.stdout.contains("started demo"),
+        "stdout: {}",
+        start.stdout
+    );
+
+    // The tunnel is really up.
+    let status = run_argv(&["tunnel", "status", "--json"]);
+    assert_eq!(status.exit_code, 0, "stderr: {}", status.stderr);
+    assert!(status.stdout.contains("\"state\":\"Running\""), "stdout: {}", status.stdout);
+
+    // The fake ssh process is really running — stop it, so the test does
+    // not leave it behind.
+    let stop = run_argv(&["tunnel", "stop", "demo"]);
+    assert_eq!(stop.exit_code, 0, "stderr: {}", stop.stderr);
+
+    std::env::remove_var("JANUS_SSH_BIN");
+    std::env::remove_var("JANUS_DATA_DIR");
+    engine.stop();
+}

@@ -84,6 +84,20 @@ pub enum AppError {
         reason: Option<String>,
     },
 
+    /// The tunnel did not come up.
+    ///
+    /// The ssh process **was** spawned, but it died before the tunnel could
+    /// be called started — the local port is taken, the host refuses the
+    /// key, the binary is broken. The engine watched the process go and
+    /// recorded why; the CLI reports that reason instead of claiming a
+    /// success that is not (spec §8).
+    ///
+    /// `reason` is the engine's own wording — it is what the user needs to
+    /// see ("ssh exited: code=Some(255) signal=None"), so it is passed on
+    /// as it is.
+    #[error("tunnel \"{name}\" failed to start: {reason}")]
+    TunnelStartFailed { name: String, reason: String },
+
     /// The tunnel did not stop in time.
     ///
     /// `stop` promises that the ssh process is gone when it returns. When
