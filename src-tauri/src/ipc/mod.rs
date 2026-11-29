@@ -16,8 +16,12 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// A frame sent by the client.
+///
+/// The `type` tag is **lowercase on the wire** (spec §5.2):
+/// `{"type":"hello",…}` / `{"type":"call",…}`. The Rust variants stay
+/// PascalCase — `rename_all` only changes the serialized representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
     /// First frame of a connection — must carry the endpoint token.
     Hello { token: String },
@@ -30,8 +34,11 @@ pub enum ClientFrame {
 }
 
 /// A frame sent by the server.
+///
+/// The `type` tag is lowercase on the wire (spec §5.2):
+/// `{"type":"hello_ok",…}` / `{"type":"result",…}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
     HelloOk {
         engine: EngineInfo,

@@ -92,7 +92,7 @@ fn client_frames_round_trip() {
         params: serde_json::json!({ "profile_id": "abc" }),
     };
     let text = serde_json::to_string(&frame).unwrap();
-    assert!(text.contains("\"type\":\"Call\""));
+    assert!(text.contains("\"type\":\"call\""));
     let back: ClientFrame = serde_json::from_str(&text).unwrap();
     match back {
         ClientFrame::Call { id, method, params } => {
@@ -148,7 +148,7 @@ fn client_call_frame_has_the_exact_wire_shape() {
     };
     assert_eq!(
         serde_json::to_string(&frame).unwrap(),
-        r#"{"type":"Call","id":7,"method":"start_tunnel","params":{"profile_id":"abc"}}"#
+        r#"{"type":"call","id":7,"method":"start_tunnel","params":{"profile_id":"abc"}}"#
     );
 }
 
@@ -159,7 +159,7 @@ fn client_hello_frame_has_the_exact_wire_shape() {
     };
     assert_eq!(
         serde_json::to_string(&frame).unwrap(),
-        r#"{"type":"Hello","token":"6f1c9d"}"#
+        r#"{"type":"hello","token":"6f1c9d"}"#
     );
 }
 
@@ -170,7 +170,7 @@ fn server_hello_frames_have_the_exact_wire_shape() {
     };
     assert_eq!(
         serde_json::to_string(&ok).unwrap(),
-        r#"{"type":"HelloOk","engine":{"pid":48213,"role":"daemon","version":"0.4.0","protocol":1,"started_at":"2026-11-29T10:00:00Z"}}"#
+        r#"{"type":"hello_ok","engine":{"pid":48213,"role":"daemon","version":"0.4.0","protocol":1,"started_at":"2026-11-29T10:00:00Z"}}"#
     );
 
     let rejected = ServerFrame::HelloRejected {
@@ -178,7 +178,7 @@ fn server_hello_frames_have_the_exact_wire_shape() {
     };
     assert_eq!(
         serde_json::to_string(&rejected).unwrap(),
-        r#"{"type":"HelloRejected","reason":"invalid token"}"#
+        r#"{"type":"hello_rejected","reason":"invalid token"}"#
     );
 }
 
@@ -192,7 +192,7 @@ fn server_result_frames_have_the_exact_wire_shape() {
     };
     assert_eq!(
         serde_json::to_string(&ok).unwrap(),
-        r#"{"type":"Result","id":7,"ok":true,"value":{"pid":48213}}"#
+        r#"{"type":"result","id":7,"ok":true,"value":{"pid":48213}}"#
     );
 
     let failed = ServerFrame::Result {
@@ -205,7 +205,7 @@ fn server_result_frames_have_the_exact_wire_shape() {
     };
     assert_eq!(
         serde_json::to_string(&failed).unwrap(),
-        r#"{"type":"Result","id":8,"ok":false,"error":{"kind":"ProfileNotFound","message":"profile not found: abc","detail":{"type":"ProfileNotFound","data":{"id":"abc"}}}}"#
+        r#"{"type":"result","id":8,"ok":false,"error":{"kind":"ProfileNotFound","message":"profile not found: abc","detail":{"type":"ProfileNotFound","data":{"id":"abc"}}}}"#
     );
 }
 
@@ -226,3 +226,45 @@ fn engine_lock_is_exclusive_until_it_is_dropped() {
     drop(owner);
     EngineLock::try_acquire(dir.path()).unwrap();
 }
+
+#[test]
+fn a_contended_lock_reports_lock_unavailable_not_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = EngineLock::try_acquire(dir.path()).unwrap();
+
+    // Windows 上 `flock`/`LockFileEx` 的“锁被占用”是 os error 33
+    // (ERROR_LOCK_VIOLATION)，Rust 的 `decode_error_kind` 没有这个分支 →
+    // `ErrorKind::Uncategorized`。按 `ErrorKind::WouldBlock` 判定在 Windows 上
+    // 永远不会命中，锁被占用会退化成 `AppError::Io`，
+    // “拿不到锁的进程不能当 engine owner” 这条不变式就破了。
+    let err = EngineLock::try_acquire(dir.path()).unwrap_err();
+    match err {
+        AppError::LockUnavailable { resource } => {
+            assert!(
+                resource.ends_with("engine.lock"),
+                "the error must name the lock file, got {resource}"
+            );
+        }
+        other => panic!("expected LockUnavailable, got {other:?}"),
+    }
+
+    drop(owner);
+}
+
+#[test]
+fn the_run_dir_is_private_on_unix() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        EngineLock::try_acquire(&run_dir).unwrap();
+        let mode = std::fs::metadata(&run_dir).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o700,
+            "run dir must be 0700 — it holds the socket and the token"
+        );
+    }
+}
+
