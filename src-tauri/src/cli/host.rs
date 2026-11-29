@@ -5,7 +5,7 @@
 
 use crate::cli::command::HostCommand;
 use crate::cli::output::{json_line, render_table};
-use crate::cli::CliOutcome;
+use crate::cli::{block_on, CliOutcome};
 use crate::domain::ConnectionTestResult;
 use crate::error::AppError;
 use crate::services::ssh_config_service::SshConfigService;
@@ -22,16 +22,6 @@ pub fn run(cmd: HostCommand) -> CliOutcome {
             HostCommand::Test { alias, json } => test(&alias, json).await,
         }
     })
-}
-
-fn block_on<F: std::future::Future<Output = CliOutcome>>(fut: F) -> CliOutcome {
-    match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt.block_on(fut),
-        Err(e) => CliOutcome::error(&AppError::Io {
-            path: "<runtime>".into(),
-            reason: e.to_string(),
-        }),
-    }
 }
 
 /// `host list` — the hosts in `~/.ssh/config`.
@@ -68,10 +58,35 @@ async fn list(json: bool) -> CliOutcome {
 /// `host test <alias>` — can the host be reached?
 async fn test(alias: &str, json: bool) -> CliOutcome {
     let service = SshConfigService::new();
+
+    // The alias is checked against the SSH config *before* the connection
+    // is attempted. A name that is not in the config is a mistake, and
+    // "mistake" is a different answer from "unreachable": without the
+    // check a typo came back as "could not resolve hostname", which said
+    // nothing about what was actually wrong.
+    match known_alias(&service, alias).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return CliOutcome::error(&AppError::SshHostUnknown {
+                alias: alias.to_string(),
+            })
+        }
+        Err(e) => return CliOutcome::error(&e),
+    }
+
     match service.test_connection(alias).await {
         Ok(result) => render_result(alias, &result, json),
         Err(e) => CliOutcome::error(&e),
     }
+}
+
+/// Is the alias one of the hosts the SSH config defines?
+///
+/// The config is read the same way `ssh` reads it — `Include` directives
+/// and all — so an alias that lives in `~/.ssh/config.d/` counts.
+async fn known_alias(service: &SshConfigService, alias: &str) -> Result<bool, AppError> {
+    let hosts = service.load_hosts().await?;
+    Ok(hosts.iter().any(|host| host.alias == alias))
 }
 
 /// Render a connection test result.
@@ -91,16 +106,38 @@ fn render_result(alias: &str, result: &ConnectionTestResult, json: bool) -> CliO
             }
         }
         ConnectionTestResult::Unreachable { reason } => {
-            if json {
-                CliOutcome::ok(json_line(&serde_json::json!({
+            // The result stays on stdout — it is what the caller asked
+            // for — but the exit code says the test failed. A failed
+            // connectivity test is not an idempotent no-op: `ping`,
+            // `nc -z` and `curl` all fail when the host does not answer,
+            // and a script that says `if janus-ssh host test prod` must
+            // not be told that an unreachable host is a success.
+            let why = one_line(reason);
+            let stdout = if json {
+                json_line(&serde_json::json!({
                     "kind": "Unreachable",
                     // The whole complaint, minus the newline `ssh` ends it
                     // with.
                     "reason": reason.trim(),
-                })))
+                }))
+            } else if why.is_empty() {
+                // `ssh` sometimes fails without saying why — a `ProxyCommand`
+                // that cannot be run, for instance.
+                format!("{alias}: unreachable\n")
             } else {
-                CliOutcome::ok(format!("{alias}: unreachable — {}\n", one_line(reason)))
-            }
+                format!("{alias}: unreachable — {why}\n")
+            };
+            CliOutcome::failed_with_output(
+                stdout,
+                &AppError::NetworkUnreachable {
+                    alias: alias.to_string(),
+                    reason: if why.is_empty() {
+                        "no reason given".to_string()
+                    } else {
+                        why.to_string()
+                    },
+                },
+            )
         }
     }
 }
@@ -141,10 +178,52 @@ mod tests {
             },
             false,
         );
-        assert_eq!(outcome.exit_code, 0);
+        // The answer is on stdout, the exit code says it failed.
+        assert_eq!(outcome.exit_code, 1);
         assert_eq!(
             outcome.stdout,
             "prod: unreachable — ssh: connect to host prod port 22: Connection refused\n"
+        );
+        assert!(
+            outcome.stderr.contains("unreachable"),
+            "stderr: {}",
+            outcome.stderr
+        );
+    }
+
+    #[test]
+    fn an_unreachable_host_is_not_a_success() {
+        // The whole point: a script that says `if janus-ssh host test
+        // prod` must not be handed a success for a host that refused the
+        // connection.
+        let outcome = render_result(
+            "prod",
+            &ConnectionTestResult::Unreachable {
+                reason: "Connection refused\n".to_string(),
+            },
+            false,
+        );
+        assert_ne!(outcome.exit_code, 0);
+        assert_eq!(outcome.kind.as_deref(), Some("NetworkUnreachable"));
+    }
+
+    #[test]
+    fn an_unreachable_host_without_a_reason_still_says_something() {
+        // `ssh` sometimes fails without saying why — a `ProxyCommand`
+        // that cannot be run, for instance.
+        let outcome = render_result(
+            "prod",
+            &ConnectionTestResult::Unreachable {
+                reason: String::new(),
+            },
+            false,
+        );
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.stdout, "prod: unreachable\n");
+        assert!(
+            outcome.stderr.contains("no reason given"),
+            "stderr: {}",
+            outcome.stderr
         );
     }
 
@@ -166,6 +245,8 @@ mod tests {
             },
             true,
         );
+        // The payload is still there — only the exit code changed.
+        assert_eq!(outcome.exit_code, 1);
         let parsed: Value = serde_json::from_str(outcome.stdout.trim()).unwrap();
         assert_eq!(parsed["kind"], "Unreachable");
         assert_eq!(parsed["reason"], "nope");

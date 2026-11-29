@@ -8,7 +8,7 @@ use crate::cli::command::SettingsCommand;
 use crate::cli::engine_link::EngineLink;
 use crate::cli::output::json_line;
 use crate::cli::owner::Owner;
-use crate::cli::CliOutcome;
+use crate::cli::{block_on, CliOutcome};
 use crate::error::AppError;
 use crate::ipc::method as methods;
 use crate::persistence::atomic_json_store::AtomicJsonStore;
@@ -29,16 +29,6 @@ pub fn run(cmd: SettingsCommand) -> CliOutcome {
             SettingsCommand::Set { assignment } => set(assignment).await,
         }
     })
-}
-
-fn block_on<F: std::future::Future<Output = CliOutcome>>(fut: F) -> CliOutcome {
-    match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt.block_on(fut),
-        Err(e) => CliOutcome::error(&AppError::Io {
-            path: "<runtime>".into(),
-            reason: e.to_string(),
-        }),
-    }
 }
 
 /// The settings a `settings set` assignment may change (spec §6.5).
@@ -382,10 +372,38 @@ async fn set(assignments: Vec<String>) -> CliOutcome {
         assignment.apply(&mut next);
     }
 
+    // A no-op says so. The offline path's diff-then-write guard returns
+    // `Ok(())` without touching the disk, so without this a script
+    // could not tell "written" from "nothing changed" — both said
+    // "settings updated".
+    if next == current {
+        return CliOutcome::ok(reply("settings unchanged\n", &parsed));
+    }
+
     match write_settings(&mut owner, current, next).await {
-        Ok(()) => CliOutcome::ok("settings updated\n".to_string()),
+        Ok(()) => CliOutcome::ok(reply("settings updated\n", &parsed)),
         Err(e) => CliOutcome::error(&e),
     }
+}
+
+/// The answer to a `settings set` — the status line plus any note.
+///
+/// `ssh.config_path` is stored but nothing reads it yet: the SSH config
+/// is still read from `~/.ssh/config` (see `SshConfigService::new`).
+/// The CLI says so instead of letting the user believe the path took
+/// effect. Adopting the path needs `SshConfigService::at(path)` and `~`
+/// expansion — a separate task.
+fn reply(status: &str, assignments: &[Assignment]) -> String {
+    let mut out = status.to_string();
+    if assignments
+        .iter()
+        .any(|assignment| matches!(assignment, Assignment::SshConfigPath(_)))
+    {
+        out.push_str(
+            "note: ssh.config_path is saved, but nothing reads it yet — the SSH config is still read from ~/.ssh/config\n",
+        );
+    }
+    out
 }
 
 /// Render the settings as `key = value` lines.
@@ -464,4 +482,51 @@ async fn settings_dao() -> Result<Arc<dyn SettingsDAO>, AppError> {
     let dir = crate::app_paths::app_data_dir();
     let store = AtomicJsonStore::new(&dir).await?;
     Ok(Arc::new(JsonSettingsDAO::new(store)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_field_vocabulary_is_pinned() {
+        // `Field::ALL` is a list next to the enum, so the two can drift
+        // apart without the compiler noticing: a new variant that is not
+        // added to `ALL` would be neither settable nor shown, and
+        // `from_key` would call it unknown. The count is pinned so that
+        // adding a field means adding it to the list.
+        assert_eq!(Field::ALL.len(), 13);
+    }
+
+    #[test]
+    fn every_field_is_reachable_by_its_key() {
+        // The round trip: the key a field prints must find the field
+        // again. A duplicate key would break it.
+        for field in Field::ALL {
+            assert_eq!(
+                Field::from_key(field.key()),
+                Some(*field),
+                "the key {:?} does not find its own field",
+                field.key()
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_path_is_announced_as_not_adopted_yet() {
+        // The note says the truth: the path is stored, nothing reads it.
+        let with_path = reply(
+            "settings updated\n",
+            &[Assignment::SshConfigPath("/tmp/x".to_string())],
+        );
+        assert!(with_path.contains("ssh.config_path"), "reply: {with_path}");
+        assert!(
+            with_path.contains("nothing reads it yet"),
+            "reply: {with_path}"
+        );
+
+        // Other assignments say nothing about it.
+        let without_path = reply("settings updated\n", &[Assignment::GeneralTheme(Theme::Dark)]);
+        assert_eq!(without_path, "settings updated\n");
+    }
 }

@@ -8,11 +8,16 @@
 //! the same way. [`Owner::acquire`] implements the chain of spec §4.2:
 //!
 //! 1. probe the engine → if it answers, it owns the data;
-//! 2. otherwise take the engine lock → this process owns the data, and no
-//!    engine can start while it holds the lock;
+//! 2. otherwise take the engine lock → this process owns the data;
 //! 3. if the lock is held, an engine came up in the meantime → probe again
 //!    and go through IPC;
 //! 4. if that fails too, the engine is busy.
+//!
+//! Step 2 only keeps *another CLI* out for as long as the lock is held.
+//! It keeps an *engine* out only once the engine holds `engine.lock` for
+//! its whole lifetime — that is not true yet (no engine role exists), so
+//! the exclusion of the engine rests on the endpoint probe alone. The
+//! daemon task has to make it true.
 
 use crate::cli::engine_link::{acquire_write_lock, EngineLink};
 use crate::error::AppError;
@@ -29,8 +34,14 @@ pub enum Owner {
     Engine(EngineLink),
     /// No engine — this process owns the files.
     ///
-    /// The lock is held for as long as the owner lives, so no engine can
-    /// start (or write) while the change is in flight.
+    /// The lock is held for as long as the owner lives.
+    ///
+    /// **Precondition:** the engine holds `engine.lock` for its entire
+    /// lifetime — until that is true, an engine started by another means
+    /// could still write the files concurrently, and the engine's memory
+    /// and the CLI's disk would fork silently (spec §4.2, risk R4). No
+    /// engine role exists yet, so today the lock only keeps *another
+    /// CLI* out. The daemon task has to make it true.
     Offline(EngineLock),
 }
 

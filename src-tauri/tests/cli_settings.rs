@@ -125,6 +125,36 @@ fn the_settings_commands_without_an_engine() {
         show.stdout
     );
 
+    // --- 再设一次同样的值：没有变 ---
+    // 离线路径的 diff-then-write guard 不会碰磁盘，命令必须说清楚
+    // "没变" —— 否则脚本分不清"写了"和"没变"。
+    let set = run_argv(&["settings", "set", "general.theme=Dark"]);
+    assert_eq!(set.exit_code, 0, "stderr: {}", set.stderr);
+    assert!(
+        set.stdout.contains("settings unchanged"),
+        "stdout: {}",
+        set.stdout
+    );
+    assert!(
+        !set.stdout.contains("settings updated"),
+        "stdout: {}",
+        set.stdout
+    );
+
+    // --- ssh.config_path：存了，但没人读它 ---
+    let set = run_argv(&["settings", "set", "ssh.config_path=/tmp/janus-x"]);
+    assert_eq!(set.exit_code, 0, "stderr: {}", set.stderr);
+    assert!(
+        set.stdout.contains("ssh.config_path"),
+        "stdout: {}",
+        set.stdout
+    );
+    assert!(
+        set.stdout.contains("nothing reads it yet"),
+        "stdout: {}",
+        set.stdout
+    );
+
     // --- set 数值与 null ---
     let set = run_argv(&[
         "settings",
