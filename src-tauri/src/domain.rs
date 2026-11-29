@@ -128,6 +128,17 @@ impl Tunnel {
     /// cleared: the user has to see why the tunnel is not up, and the
     /// attempt that is on its way has not fixed that yet. It is `None`
     /// when the tunnel ended without a fault (a clean exit).
+    ///
+    /// **What `stopped_at` means here.** It is the moment the tunnel
+    /// **went down** — not the moment somebody stopped it. A tunnel that
+    /// is waiting for its retry was not stopped by anybody; it fell
+    /// over, and this is when it fell. The field keeps the same meaning
+    /// it has in [`Tunnel::mark_failed`] ("the tunnel is not up since"),
+    /// so the frontend does not have to tell the two states apart.
+    ///
+    /// `started_at` is **not** touched: it still holds the moment the
+    /// *last attempt* came up. It is overwritten when the next attempt
+    /// succeeds.
     pub fn mark_reconnecting(&mut self, now: DateTime<Utc>, error: Option<String>) {
         self.state = TunnelState::Reconnecting;
         self.pid = None;

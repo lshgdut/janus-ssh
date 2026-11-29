@@ -51,6 +51,22 @@ impl ReconnectService {
         }
         drop(set);
 
+        match self.next_attempt(profile_id).await {
+            Some(after_ms) => ReconnectDecision::Reconnect { after_ms },
+            None => ReconnectDecision::Skip,
+        }
+    }
+
+    /// The delay before the next attempt — the attempt is counted.
+    ///
+    /// The backoff counts the attempts that follow each other, whatever
+    /// made them fail: an ssh process that died and a launch that could
+    /// not be made are both attempts, and both push the next one further
+    /// out.
+    ///
+    /// `None` when the attempt budget the user configured is used up —
+    /// there is nothing left to wait for.
+    pub async fn next_attempt(&self, profile_id: Uuid) -> Option<u64> {
         let policy = self.policy().await;
 
         let mut counts = self.attempt_count.lock().await;
@@ -58,13 +74,12 @@ impl ReconnectService {
         if let Some(max) = policy.max_attempts {
             if attempt > max {
                 counts.insert(profile_id, attempt);
-                return ReconnectDecision::Skip;
+                return None;
             }
         }
         counts.insert(profile_id, attempt);
 
-        let delay_ms = backoff_delay(attempt, &policy);
-        ReconnectDecision::Reconnect { after_ms: delay_ms }
+        Some(backoff_delay(attempt, &policy))
     }
 
     /// Cancel the reconnect attempts of a profile.
