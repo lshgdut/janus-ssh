@@ -66,7 +66,16 @@ fn endpoint_file_is_private_on_unix() {
 #[test]
 fn removing_a_missing_endpoint_is_not_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    Endpoint::remove(dir.path()); // must not panic
+    Endpoint::remove(dir.path()).unwrap(); // missing file → Ok, not an error
+}
+
+#[test]
+fn removing_an_existing_endpoint_deletes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    sample_endpoint().write(dir.path()).unwrap();
+    assert!(Endpoint::path(dir.path()).exists());
+    Endpoint::remove(dir.path()).unwrap();
+    assert!(!Endpoint::path(dir.path()).exists());
 }
 
 #[test]
@@ -268,3 +277,119 @@ fn the_run_dir_is_private_on_unix() {
     }
 }
 
+#[test]
+fn endpoint_json_shape_is_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let ep = sample_endpoint();
+    ep.write(dir.path()).unwrap();
+    let raw = std::fs::read_to_string(Endpoint::path(dir.path())).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    for key in [
+        "version",
+        "pid",
+        "role",
+        "transport",
+        "addr",
+        "token",
+        "started_at",
+    ] {
+        assert!(
+            json.get(key).is_some(),
+            "endpoint JSON must contain `{key}`: {raw}"
+        );
+    }
+    assert_eq!(
+        json.as_object().unwrap().len(),
+        7,
+        "endpoint JSON must have exactly these 7 keys: {raw}"
+    );
+}
+
+#[test]
+fn reading_an_endpoint_with_a_future_version_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ep = sample_endpoint();
+    ep.version = 99;
+    // 直接写盘（绕开 `write` 的版本检查——它只在 `read` 侧校验）。
+    std::fs::write(
+        Endpoint::path(dir.path()),
+        serde_json::to_vec_pretty(&ep).unwrap(),
+    )
+    .unwrap();
+    let err = Endpoint::read(dir.path()).unwrap_err();
+    assert!(matches!(err, AppError::Io { .. }), "got {err:?}");
+    assert!(
+        err.to_string().contains("unsupported endpoint version"),
+        "got {err}"
+    );
+}
+
+#[test]
+fn writing_an_endpoint_leaves_no_temp_file_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    sample_endpoint().write(dir.path()).unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+}
+
+#[test]
+fn a_failed_result_frame_decodes_with_its_structured_detail() {
+    // `AppError` 是相邻标记的 `#[serde(tag = "type", content = "data")]` ——
+    // Task 6 的 client 正是解这条路径，这里第一次真正跑它。
+    let frame = ServerFrame::Result {
+        id: 42,
+        ok: false,
+        value: None,
+        error: Some(WireError {
+            kind: "ProfileNotFound".into(),
+            message: "profile not found: abc".into(),
+            detail: Some(AppError::ProfileNotFound { id: "abc".into() }),
+        }),
+    };
+    let text = serde_json::to_string(&frame).unwrap();
+    assert!(text.contains("\"type\":\"result\""), "{text}");
+
+    let back: ServerFrame = serde_json::from_str(&text).unwrap();
+    match back {
+        ServerFrame::Result {
+            id,
+            ok,
+            value,
+            error,
+        } => {
+            assert_eq!(id, 42);
+            assert!(!ok);
+            assert!(value.is_none());
+            let error = error.expect("the error must survive the round trip");
+            assert_eq!(error.kind, "ProfileNotFound");
+            assert_eq!(error.message, "profile not found: abc");
+            match error.detail {
+                Some(AppError::ProfileNotFound { id }) => assert_eq!(id, "abc"),
+                other => panic!("unexpected detail: {other:?}"),
+            }
+        }
+        other => panic!("unexpected frame: {other:?}"),
+    }
+}
+
+#[test]
+fn a_wire_error_without_a_detail_decodes() {
+    // `detail` 是可选的：类型宣称可选就得真的可选 —— 缺字段不能报
+    // “missing field”。
+    let json = r#"{"type":"result","id":1,"ok":false,"error":{"kind":"Unknown","message":"boom"}}"#;
+    let frame: ServerFrame = serde_json::from_str(json).unwrap();
+    match frame {
+        ServerFrame::Result { error, .. } => {
+            let error = error.expect("error must be present");
+            assert_eq!(error.kind, "Unknown");
+            assert_eq!(error.message, "boom");
+            assert!(error.detail.is_none());
+        }
+        other => panic!("unexpected frame: {other:?}"),
+    }
+}

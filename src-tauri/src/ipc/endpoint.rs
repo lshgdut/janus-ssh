@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 /// File name inside the run directory.
 pub const ENDPOINT_FILE: &str = "engine.json";
 
+/// Temp file used for the atomic write. Lives next to the endpoint file so
+/// the rename stays within one filesystem (and is therefore atomic).
+pub const TMP_FILE: &str = ".engine.json.tmp";
+
 /// Endpoint file format version.
 pub const ENDPOINT_VERSION: u32 = 1;
 
@@ -33,6 +37,12 @@ impl Endpoint {
     }
 
     /// Write the endpoint file, creating `run_dir` with 0700 if needed.
+    ///
+    /// Atomic: the content is written to a sibling temp file and renamed over
+    /// the target. A reader that polls for the file's *existence* (the CLI
+    /// does, per spec §4.3) must never observe a half-written file — it would
+    /// parse as a decode error and the caller would treat a live engine as
+    /// absent, delete the endpoint file and start a second daemon.
     pub fn write(&self, run_dir: &Path) -> Result<(), AppError> {
         std::fs::create_dir_all(run_dir).map_err(|e| AppError::Io {
             path: run_dir.display().to_string(),
@@ -41,11 +51,57 @@ impl Endpoint {
         set_dir_permissions(run_dir)?;
 
         let path = Self::path(run_dir);
+        // The temp file must live in the *same directory* as the target:
+        // `rename` is only atomic within a single filesystem.
+        let tmp_path = run_dir.join(TMP_FILE);
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| AppError::Encode {
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
-        write_private(&path, &bytes)?;
+
+        {
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp_path).map_err(|e| AppError::Io {
+                path: tmp_path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            file.write_all(&bytes).map_err(|e| AppError::Io {
+                path: tmp_path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            file.sync_all().map_err(|e| AppError::Io {
+                path: tmp_path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            // fchmod on the open handle — the path form is subject to a
+            // rename race between open and chmod. The mode of a newly created
+            // file is masked by the process umask, and an already existing
+            // file keeps its old mode — pin it to 0600 either way.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| AppError::Io {
+                        path: tmp_path.display().to_string(),
+                        reason: e.to_string(),
+                    })?;
+            }
+        }
+
+        // The rename carries the temp file's 0600 mode over to the target.
+        std::fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            AppError::Io {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
         Ok(())
     }
 
@@ -55,63 +111,36 @@ impl Endpoint {
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
-        serde_json::from_slice(&data).map_err(|e| AppError::Decode {
+        let endpoint: Endpoint = serde_json::from_slice(&data).map_err(|e| AppError::Decode {
             path: path.display().to_string(),
             reason: e.to_string(),
-        })
-    }
-
-    /// Delete the endpoint file. Missing file is not an error.
-    pub fn remove(run_dir: &Path) {
-        let _ = std::fs::remove_file(Self::path(run_dir));
-    }
-}
-
-/// Write the endpoint file so that it is never readable by anyone but its
-/// owner.
-///
-/// The file carries the auth token: whoever can read it can drive the engine.
-/// Creating it with the final mode (instead of writing first and chmod-ing
-/// afterwards) closes the window in which the token would be world-readable.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(path).map_err(|e| AppError::Io {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
-
-    // The mode of a newly created file is masked by the process umask, and an
-    // already existing file keeps its old mode — pin it to 0600 either way.
-    set_file_permissions(path)?;
-
-    file.write_all(bytes).map_err(|e| AppError::Io {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })
-}
-
-#[cfg(unix)]
-fn set_file_permissions(path: &Path) -> Result<(), AppError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-        AppError::Io {
-            path: path.display().to_string(),
-            reason: e.to_string(),
+        })?;
+        if endpoint.version != ENDPOINT_VERSION {
+            return Err(AppError::Io {
+                path: path.display().to_string(),
+                reason: format!(
+                    "unsupported endpoint version {} (expected {})",
+                    endpoint.version, ENDPOINT_VERSION
+                ),
+            });
         }
-    })
-}
+        Ok(endpoint)
+    }
 
-#[cfg(not(unix))]
-fn set_file_permissions(_path: &Path) -> Result<(), AppError> {
-    // Windows: rely on the token for authentication (see spec §5.4).
-    Ok(())
+    /// Delete the endpoint file. A missing file is not an error; anything
+    /// else is reported — a file we could not remove would be read back as a
+    /// live engine.
+    pub fn remove(run_dir: &Path) -> Result<(), AppError> {
+        let path = Self::path(run_dir);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AppError::Io {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            }),
+        }
+    }
 }
 
 #[cfg(unix)]

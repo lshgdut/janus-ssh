@@ -15,6 +15,29 @@ use serde::{Deserialize, Serialize};
 /// Wire protocol version. Bump on incompatible frame changes.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Method names — the wire vocabulary (spec §5.3).
+///
+/// One place per name so a typo becomes a compile error instead of a
+/// runtime "unknown IPC method".
+pub mod method {
+    pub const LIST_PROFILES: &str = "list_profiles";
+    pub const CREATE_PROFILE: &str = "create_profile";
+    pub const UPDATE_PROFILE: &str = "update_profile";
+    pub const DELETE_PROFILE: &str = "delete_profile";
+    pub const DUPLICATE_PROFILE: &str = "duplicate_profile";
+    pub const LIST_TUNNELS: &str = "list_tunnels";
+    pub const START_TUNNEL: &str = "start_tunnel";
+    pub const STOP_TUNNEL: &str = "stop_tunnel";
+    pub const STOP_ALL_TUNNELS: &str = "stop_all_tunnels";
+    pub const LIST_SSH_HOSTS: &str = "list_ssh_hosts";
+    pub const RESOLVE_SSH_HOST: &str = "resolve_ssh_host";
+    pub const TEST_SSH_CONNECTION: &str = "test_ssh_connection";
+    pub const GET_SETTINGS: &str = "get_settings";
+    pub const UPDATE_SETTINGS: &str = "update_settings";
+    pub const ENGINE_INFO: &str = "engine_info";
+    pub const ENGINE_SHUTDOWN: &str = "engine_shutdown";
+}
+
 /// A frame sent by the client.
 ///
 /// The `type` tag is **lowercase on the wire** (spec §5.2):
@@ -29,6 +52,8 @@ pub enum ClientFrame {
     Call {
         id: u64,
         method: String,
+        /// Always present — a method with no arguments sends `{}`, never
+        /// `null` and never an omitted field.
         params: serde_json::Value,
     },
 }
@@ -67,11 +92,28 @@ pub struct EngineInfo {
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// The response of the `engine_info` method (spec §5.3).
+///
+/// Distinct from [`EngineInfo`], which is the hello-handshake payload:
+/// the handshake carries the protocol version and the start timestamp, this
+/// one carries the live uptime and the tunnel count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineInfoResponse {
+    pub pid: u32,
+    pub role: String,
+    pub version: String,
+    pub uptime_ms: u64,
+    pub tunnel_count: usize,
+}
+
 /// Structured error: a flat message for humans plus the original `AppError`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireError {
+    /// The `AppError` variant name — PascalCase, straight off `AppError`'s
+    /// own serde tag. Not affected by the frame's lowercase `type` tag.
     pub kind: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<AppError>,
 }
 
