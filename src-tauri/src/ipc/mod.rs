@@ -41,7 +41,10 @@ pub mod role {
 /// message text. They are part of the wire contract — the server writes them,
 /// the client reads them, so they live here instead of being spelled out on
 /// both sides.
-pub mod rejection {
+///
+/// Crate-internal: only `ipc::client` and `ipc::server` speak this
+/// vocabulary, and callers see the synthetic `kind` instead.
+pub(crate) mod rejection {
     /// The peer presented the wrong auth token.
     pub const INVALID_TOKEN: &str = "invalid token";
     /// The peer speaks a different protocol version.

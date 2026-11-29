@@ -70,7 +70,7 @@ pub enum AppError {
     UnknownMethod { method: String },
 
     /// An error the peer reported — the engine answering a CLI call, or a
-    /// server rejecting a handshake. `kind` is the peer's error type name.
+    /// server rejecting a handshake.
     ///
     /// `detail` keeps the peer's *structured* error (spec §5.2 — the
     /// `--json` consumer needs it, a flat message is not enough). It is
@@ -78,6 +78,14 @@ pub enum AppError {
     /// `Option<AppError>` field is E0072, "recursive type has infinite
     /// size". `Box` is transparent for serde — the wire shape is
     /// `{"type":…,"data":{…}}` either way.
+    ///
+    /// `kind` has two vocabularies, depending on where the error came from:
+    ///
+    /// - A **method failure** — `kind` is the peer's `AppError` variant name
+    ///   (e.g. `"ProfileNotFound"`).
+    /// - A **handshake rejection** — `kind` is a synthetic category:
+    ///   `"HelloRejected"`, `"InvalidToken"` or `"ProtocolMismatch"`.
+    ///   These three are string literals in `ipc/client.rs`.
     #[error("remote error: {message}")]
     Remote {
         kind: String,

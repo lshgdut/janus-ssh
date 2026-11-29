@@ -24,8 +24,23 @@ pub struct IpcClient {
 }
 
 impl IpcClient {
-    /// Connect and complete the handshake.
+    /// Connect and complete the handshake, speaking the current protocol
+    /// version.
     pub async fn connect_unix(path: &Path, token: &str) -> Result<IpcClient, AppError> {
+        Self::connect_unix_with_protocol(path, token, PROTOCOL_VERSION).await
+    }
+
+    /// Connect and complete the handshake, speaking a *given* protocol
+    /// version.
+    ///
+    /// The version is a parameter so a peer speaking a different one can be
+    /// reached on purpose — the "protocol mismatch" rejection is part of the
+    /// contract, so it has to be reachable from a test.
+    pub async fn connect_unix_with_protocol(
+        path: &Path,
+        token: &str,
+        protocol: u32,
+    ) -> Result<IpcClient, AppError> {
         let stream = UnixStream::connect(path).await.map_err(|e| AppError::Io {
             path: path.display().to_string(),
             reason: e.to_string(),
@@ -37,7 +52,7 @@ impl IpcClient {
             &mut writer,
             &ClientFrame::Hello {
                 token: token.to_string(),
-                protocol: PROTOCOL_VERSION,
+                protocol,
             },
         )
         .await?;
@@ -62,15 +77,8 @@ impl IpcClient {
                 // `kind`: a caller must not have to match on the message
                 // text to tell "your token is wrong" from "your protocol
                 // version is wrong".
-                let kind = if reason.contains(rejection::INVALID_TOKEN) {
-                    "InvalidToken"
-                } else if reason.contains(rejection::PROTOCOL_MISMATCH) {
-                    "ProtocolMismatch"
-                } else {
-                    "HelloRejected"
-                };
                 return Err(AppError::Remote {
-                    kind: kind.to_string(),
+                    kind: rejection_kind(&reason).to_string(),
                     message: format!("handshake rejected: {reason}"),
                     // A rejection carries no structured error — there is no
                     // method call behind it that could have failed.
@@ -158,5 +166,48 @@ impl IpcClient {
                 _ => continue,
             }
         }
+    }
+}
+
+/// Map a handshake rejection reason to the `kind` a caller matches on.
+///
+/// The whole point of the mapping is that a caller never has to look at the
+/// message text: "your token is wrong" and "your protocol version is
+/// wrong" are different failures and must not look alike.
+///
+/// The three values are the vocabulary documented on
+/// [`crate::error::AppError::Remote`].
+fn rejection_kind(reason: &str) -> &'static str {
+    if reason.contains(rejection::INVALID_TOKEN) {
+        "InvalidToken"
+    } else if reason.contains(rejection::PROTOCOL_MISMATCH) {
+        "ProtocolMismatch"
+    } else {
+        "HelloRejected"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rejection_kind;
+
+    #[test]
+    fn a_wrong_token_is_its_own_kind() {
+        assert_eq!(rejection_kind("invalid token"), "InvalidToken");
+    }
+
+    #[test]
+    fn a_protocol_mismatch_is_its_own_kind() {
+        assert_eq!(
+            rejection_kind("protocol mismatch: server 1, client 2"),
+            "ProtocolMismatch"
+        );
+    }
+
+    #[test]
+    fn an_unclassified_rejection_falls_back_to_the_generic_kind() {
+        // The server also rejects a first frame that is not a hello —
+        // that reason names neither of the two known causes.
+        assert_eq!(rejection_kind("expected hello"), "HelloRejected");
     }
 }

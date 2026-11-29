@@ -112,10 +112,52 @@ async fn wrong_token_is_rejected() {
     let err = IpcClient::connect_unix(&sock_path, "wrong-token")
         .await
         .unwrap_err();
-    assert!(
-        err.to_string().contains("rejected"),
-        "unexpected error: {err}"
-    );
+    // 断言 `kind` 本身，不只是 Display 文本：`Remote` 的 Display 是
+    // "remote error: {message}" —— 不管 kind 是什么都能通过，所以只断言
+    // 文本的话，把整个 kind 映射删掉这个测试照样是绿的。
+    match err {
+        AppError::Remote { kind, detail, .. } => {
+            assert_eq!(
+                kind, "InvalidToken",
+                "a wrong token must be its own kind, not a generic rejection"
+            );
+            assert!(
+                detail.is_none(),
+                "a rejection carries no structured error: {detail:?}"
+            );
+        }
+        other => panic!("expected a remote rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_protocol_mismatch_is_reported_with_its_own_kind() {
+    let server = start_server().await;
+
+    // `IpcClient::connect_unix` 永远说当前的协议版本，所以版本不匹配这条
+    // 路径只能用 `connect_unix_with_protocol` 走通 —— 走的是真的客户端、
+    // 真的服务端、真的拒绝帧，只是客户端说的版本不对。
+    let err = IpcClient::connect_unix_with_protocol(
+        &server.socket,
+        TEST_TOKEN,
+        janus_ssh_lib::ipc::PROTOCOL_VERSION + 1,
+    )
+    .await
+    .unwrap_err();
+
+    match err {
+        AppError::Remote { kind, detail, .. } => {
+            assert_eq!(
+                kind, "ProtocolMismatch",
+                "a protocol mismatch must be its own kind, not a generic rejection"
+            );
+            assert!(
+                detail.is_none(),
+                "a rejection carries no structured error: {detail:?}"
+            );
+        }
+        other => panic!("expected a remote rejection, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -229,6 +271,10 @@ async fn every_method_constant_has_a_dispatch_branch() {
     // 报角色错误而不是把服务器关掉 —— 后面的方法才有机会跑到。
     let mut server = start_server_with_role("gui").await;
 
+    // 这个列表是硬编码的字面量：第 17 个方法常量不会被这条测试覆盖
+    // （多出来的那个常量不在列表里）。`tests/ipc_endpoint.rs` 的
+    // `the_method_constants_match_the_wire_vocabulary` 会把常量数组和字面量
+    // 数组钉在一起 —— 两条测试一起兜住"每个方法都有分派分支"。
     let methods = [
         method::LIST_PROFILES,
         method::CREATE_PROFILE,
@@ -251,15 +297,25 @@ async fn every_method_constant_has_a_dispatch_branch() {
     for m in methods {
         // 参数是空的：有的方法会因此报参数错误，有的会正常返回 —— 都不要紧。
         // 唯一要排除的是 "unknown method"，它说明这个常量没有分派分支。
-        if let Err(err) = server.client.call(m, json!({})).await {
-            let unknown = match &err {
-                AppError::Remote { kind, detail, .. } => {
-                    kind == "UnknownMethod"
-                        || matches!(detail.as_deref(), Some(AppError::UnknownMethod { .. }))
-                }
-                _ => false,
-            };
-            assert!(!unknown, "method `{m}` has no dispatch branch: {err:?}");
+        //
+        // 断言有两层：
+        // 1. 服务端**确实回答了** —— 服务端死了的话 `call` 返回的是
+        //    `AppError::Io`，那不是"方法没实现"而是测试环境坏了，必须红。
+        //    （旧写法只查 "是不是 UnknownMethod"，服务端死了会静默通过。）
+        // 2. 回答里没有 "UnknownMethod" —— 无论是 kind 还是 detail。
+        match server.client.call(m, json!({})).await {
+            Ok(_) => {}
+            Err(AppError::Remote { kind, detail, .. }) => {
+                assert_ne!(
+                    kind, "UnknownMethod",
+                    "method `{m}` has no dispatch branch"
+                );
+                assert!(
+                    !matches!(detail.as_deref(), Some(AppError::UnknownMethod { .. })),
+                    "method `{m}` has no dispatch branch"
+                );
+            }
+            Err(other) => panic!("the server did not answer for `{m}`: {other:?}"),
         }
     }
 }
