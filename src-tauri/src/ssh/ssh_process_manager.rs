@@ -54,7 +54,11 @@ impl SshProcessHandle {
     }
 }
 
-unsafe fn libc_kill(pid: i32, signal: i32) -> i32 {
+/// Send a signal to a process.
+///
+/// Crate-internal so that the CLI's daemon management can ask a wedged
+/// engine to terminate without growing a second copy of the FFI.
+pub(crate) unsafe fn libc_kill(pid: i32, signal: i32) -> i32 {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

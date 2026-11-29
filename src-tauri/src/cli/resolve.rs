@@ -37,3 +37,20 @@ pub fn resolve_target(profiles: &[Profile], target: &str) -> Result<Uuid, AppErr
         }
     }
 }
+
+/// Resolve `target` to a profile in `profiles`.
+///
+/// The same as [`resolve_target`], but hands back the profile itself — the
+/// commands want the name and the behaviour flags, not just the id.
+pub fn find_profile<'a>(
+    profiles: &'a [Profile],
+    target: &str,
+) -> Result<&'a Profile, AppError> {
+    let id = resolve_target(profiles, target)?;
+    profiles
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| AppError::ProfileNotFound {
+            id: id.to_string(),
+        })
+}

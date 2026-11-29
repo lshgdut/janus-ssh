@@ -14,10 +14,9 @@
 //! 4. if that fails too, the engine is busy.
 //!
 //! Step 2 only keeps *another CLI* out for as long as the lock is held.
-//! It keeps an *engine* out only once the engine holds `engine.lock` for
-//! its whole lifetime — that is not true yet (no engine role exists), so
-//! the exclusion of the engine rests on the endpoint probe alone. The
-//! daemon task has to make it true.
+//! It keeps the *daemon* out because the daemon holds `engine.lock` for its
+//! whole lifetime. (The GUI role does not take the lock yet — it is the
+//! only engine the CLI can still meet without one.)
 
 use crate::cli::engine_link::{acquire_write_lock, EngineLink};
 use crate::error::AppError;
@@ -36,12 +35,8 @@ pub enum Owner {
     ///
     /// The lock is held for as long as the owner lives.
     ///
-    /// **Precondition:** the engine holds `engine.lock` for its entire
-    /// lifetime — until that is true, an engine started by another means
-    /// could still write the files concurrently, and the engine's memory
-    /// and the CLI's disk would fork silently (spec §4.2, risk R4). No
-    /// engine role exists yet, so today the lock only keeps *another
-    /// CLI* out. The daemon task has to make it true.
+    /// The engine holds `engine.lock` for its entire lifetime, so a
+    /// running engine cannot be written behind (spec §4.2, risk R4).
     Offline(EngineLock),
 }
 

@@ -9,8 +9,8 @@ use crate::cli::engine_link::EngineLink;
 use crate::cli::forwards::{parse_assignment, parse_forward_spec, Assignment};
 use crate::cli::output::{json_line, render_table};
 use crate::cli::owner::Owner;
-use crate::cli::resolve::resolve_target;
-use crate::cli::{block_on, CliOutcome};
+use crate::cli::resolve::find_profile;
+use crate::cli::{block_on, decode, CliOutcome};
 use crate::domain::{Behavior, PortForward, Profile};
 use crate::error::AppError;
 use crate::ipc::lock::EngineLock;
@@ -59,11 +59,9 @@ enum Writer {
     ///
     /// The lock is held for as long as the writer lives.
     ///
-    /// **Precondition:** the engine holds `engine.lock` for its entire
-    /// lifetime — until that is true, an engine started by another means
-    /// could still write the files concurrently, and the two would fork
-    /// silently (spec §4.2, risk R4). No engine role exists yet, so
-    /// today the lock only keeps *another CLI* out. See the daemon task.
+    /// The lock is what keeps the daemon out: it holds `engine.lock` for
+    /// its whole lifetime, so a daemon that owns the engine cannot be
+    /// written behind (spec §4.2, risk R4).
     Offline {
         /// Keeps the engine lock for as long as the writer lives.
         _lock: EngineLock,
@@ -215,7 +213,7 @@ impl Editable {
 
 /// `profile list` — every profile, as a table.
 async fn list(json: bool) -> CliOutcome {
-    match load_profiles().await {
+    match crate::cli::load_profiles().await {
         Ok(profiles) => CliOutcome::ok(if json {
             crate::cli::profiles_json(&profiles)
         } else {
@@ -227,7 +225,7 @@ async fn list(json: bool) -> CliOutcome {
 
 /// `profile show <target>` — one profile in detail.
 async fn show(target: &str, json: bool) -> CliOutcome {
-    let profiles = match load_profiles().await {
+    let profiles = match crate::cli::load_profiles().await {
         Ok(p) => p,
         Err(e) => return CliOutcome::error(&e),
     };
@@ -424,17 +422,6 @@ fn profile_outcome(profile: &Profile, json: bool, verb: &str) -> CliOutcome {
     }
 }
 
-/// Resolve `target` to a profile in `profiles`.
-fn find_profile<'a>(profiles: &'a [Profile], target: &str) -> Result<&'a Profile, AppError> {
-    let id = resolve_target(profiles, target)?;
-    profiles
-        .iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| AppError::ProfileNotFound {
-            id: id.to_string(),
-        })
-}
-
 /// Render one profile for a human reader.
 fn render_profile(profile: &Profile) -> String {
     let mut out = String::new();
@@ -469,25 +456,6 @@ fn render_profile(profile: &Profile) -> String {
         &rows,
     ));
     out
-}
-
-/// Load the profiles — from the engine when one is running, from disk
-/// otherwise.
-async fn load_profiles() -> Result<Vec<Profile>, AppError> {
-    match EngineLink::open_existing().await? {
-        Some(mut link) => {
-            let value = link.call(methods::LIST_PROFILES, serde_json::json!({})).await?;
-            decode(value)
-        }
-        None => load_profiles_from_disk().await,
-    }
-}
-
-/// Load the profiles straight from disk (no engine running).
-async fn load_profiles_from_disk() -> Result<Vec<Profile>, AppError> {
-    let dir = crate::app_paths::app_data_dir();
-    let store = AtomicJsonStore::new(&dir).await?;
-    JsonProfileDAO::new(store).load_all().await
 }
 
 /// A `ProfileService` over the on-disk DAO.
@@ -539,14 +507,6 @@ fn decide(answer: Option<&str>, is_terminal: bool) -> Result<bool, AppError> {
         answer.map(|a| a.trim().to_ascii_lowercase()),
         Some(a) if a == "y" || a == "yes"
     ))
-}
-
-/// Decode a value the engine sent.
-fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, AppError> {
-    serde_json::from_value(value).map_err(|e| AppError::Decode {
-        path: "<ipc>".into(),
-        reason: e.to_string(),
-    })
 }
 
 #[cfg(test)]

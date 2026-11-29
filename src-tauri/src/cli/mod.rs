@@ -9,6 +9,7 @@
 //! `argv[1]`, so the CLI path must compile with `--no-default-features`.
 
 pub mod command;
+pub mod daemon;
 pub mod engine_link;
 pub mod forwards;
 pub mod host;
@@ -17,9 +18,13 @@ pub mod owner;
 pub mod profile;
 pub mod resolve;
 pub mod settings;
+pub mod tunnel;
 
-use crate::domain::Profile;
+use crate::domain::{ManagedPID, Profile};
 use crate::error::AppError;
+use crate::ipc::method as methods;
+use crate::persistence::managed_pid_dao::ManagedPIDDAO;
+use crate::persistence::profile_dao::ProfileDAO;
 use clap::Parser;
 use serde_json::Value;
 
@@ -262,9 +267,11 @@ pub fn run(argv: Vec<String>) -> CliOutcome {
 
     let mut outcome = match cli.command {
         command::Command::Profile { cmd } => crate::cli::profile::run(cmd),
+        command::Command::Tunnel { cmd } => crate::cli::tunnel::run(cmd),
         command::Command::Settings { cmd } => crate::cli::settings::run(cmd),
         command::Command::Host { cmd } => crate::cli::host::run(cmd),
-        _ => CliOutcome::usage("not implemented yet"),
+        command::Command::Daemon { cmd } => crate::cli::daemon::run(cmd),
+        command::Command::Serve { idle_timeout } => crate::cli::daemon::serve(idle_timeout),
     };
 
     // With `--json`, errors are rendered as JSON on stderr so scripts can
@@ -353,6 +360,49 @@ pub fn profiles_table(profiles: &[Profile]) -> String {
 /// Shared helper: profiles as JSON.
 pub fn profiles_json(profiles: &[Profile]) -> String {
     output::json_line(&serde_json::to_value(profiles).unwrap_or(Value::Null))
+}
+
+/// Load the profiles — from the engine when one is running, from disk
+/// otherwise.
+///
+/// The engine is the authority when it is there: it holds the profiles in
+/// memory, and the files are its to write (spec §4.4). Without an engine
+/// the files are all there is.
+pub async fn load_profiles() -> Result<Vec<Profile>, AppError> {
+    match engine_link::EngineLink::open_existing().await? {
+        Some(mut link) => {
+            let value = link.call(methods::LIST_PROFILES, serde_json::json!({})).await?;
+            decode(value)
+        }
+        None => {
+            let dir = crate::app_paths::app_data_dir();
+            let store = crate::persistence::atomic_json_store::AtomicJsonStore::new(&dir).await?;
+            crate::persistence::profile_dao::JsonProfileDAO::new(store)
+                .load_all()
+                .await
+        }
+    }
+}
+
+/// Load the managed-PID registry — the ssh processes the last engine
+/// tracked.
+///
+/// The registry is a **degraded** view of the tunnel state: it carries the
+/// pid and the start time, but no state and no error (spec §11, risk R7).
+pub async fn load_managed_pids() -> Result<Vec<ManagedPID>, AppError> {
+    let dir = crate::app_paths::app_data_dir();
+    let store = crate::persistence::atomic_json_store::AtomicJsonStore::new(&dir).await?;
+    crate::persistence::managed_pid_dao::JsonManagedPIDDAO::new(store)
+        .load_all()
+        .await
+}
+
+/// Decode a value the engine sent.
+pub fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, AppError> {
+    serde_json::from_value(value).map_err(|e| AppError::Decode {
+        path: "<ipc>".into(),
+        reason: e.to_string(),
+    })
 }
 
 /// Windows only: attach to the parent console so CLI output is visible.

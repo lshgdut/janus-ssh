@@ -239,6 +239,102 @@ impl EngineLink {
     }
 }
 
+/// Connect to the engine, starting a headless daemon if nobody owns it.
+///
+/// The daemon is the same binary running in `serve` mode — it reuses the
+/// exact same engine, so a tunnel started through it behaves identically to
+/// a tunnel started from the GUI (spec §4.3).
+///
+/// **Only for the commands that need a live engine.** A command that can
+/// answer from the files alone (`tunnel status` without an engine, `tunnel
+/// stop` of something that is not running) must not call this: starting a
+/// daemon to report "nothing is running" is exactly the kind of surprise
+/// a script does not expect.
+#[cfg(unix)]
+pub async fn ensure_engine() -> Result<EngineLink, AppError> {
+    if let Some(link) = EngineLink::open_existing().await? {
+        return Ok(link);
+    }
+    spawn_daemon().await
+}
+
+/// There is no transport to reach an engine over on this platform, so
+/// there is no daemon to start either.
+#[cfg(not(unix))]
+pub async fn ensure_engine() -> Result<EngineLink, AppError> {
+    Err(unreachable_engine("this platform has no IPC transport"))
+}
+
+/// Start `janus-ssh serve` detached and wait for it to come up.
+///
+/// The daemon is the same binary: `current_exe` resolves symlinks, so a
+/// user who invoked `/usr/local/bin/janus-ssh` gets *that* binary's daemon,
+/// not a different one.
+#[cfg(unix)]
+async fn spawn_daemon() -> Result<EngineLink, AppError> {
+    let exe = std::env::current_exe().map_err(|e| AppError::EngineSpawnFailed {
+        reason: format!("cannot locate the executable: {e}"),
+    })?;
+
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg("serve")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // The daemon outlives this process — it must not be killed when
+        // the `Child` handle is dropped.
+        .kill_on_drop(false);
+
+    // Detach from the terminal's process group so the daemon survives the
+    // shell that started it. `tokio::process::Command` exposes
+    // `process_group` as an inherent method on Unix — no trait import
+    // needed.
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|e| AppError::EngineSpawnFailed {
+        reason: e.to_string(),
+    })?;
+
+    // Wait for the daemon to register itself and start accepting
+    // connections (spec §4.3).
+    let deadline = std::time::Instant::now() + DAEMON_START_TIMEOUT;
+    loop {
+        match EngineLink::open_existing().await {
+            Ok(Some(link)) => return Ok(link),
+            // Not up yet — keep waiting.
+            Ok(None) => {}
+            // The daemon is there but turned us away. Retrying will not
+            // change that — and a daemon that is *running* means the
+            // command can go through it.
+            Err(e) => return Err(e),
+        }
+        // The daemon died on the way up (the lock is taken, the data
+        // directory is broken, …). Waiting for the timeout would only
+        // make the failure slower to report.
+        if let Some(status) = child.try_wait().map_err(|e| AppError::EngineSpawnFailed {
+            reason: e.to_string(),
+        })? {
+            return Err(AppError::EngineSpawnFailed {
+                reason: format!("the daemon exited immediately ({status})"),
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::EngineSpawnFailed {
+                reason: format!("timeout after {}s", DAEMON_START_TIMEOUT.as_secs()),
+            });
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+/// How long to wait for a freshly started daemon to register itself.
+#[cfg(unix)]
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often to look for the daemon's endpoint file while waiting.
+#[cfg(unix)]
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Whether an engine has registered itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Registration {
