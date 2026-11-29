@@ -18,6 +18,9 @@ pub fn run() {
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
+        // NOTE: `tauri-plugin-store` uses Tauri's own `app.path().app_data_dir()`,
+        // which `JANUS_DATA_DIR` does not affect. The frontend does not use
+        // this plugin today — if it ever does, its location needs a decision.
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

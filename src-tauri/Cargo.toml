@@ -32,7 +32,9 @@ tauri-plugin-dialog = { version = "2.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 唯一的数据目录解析入口（app_paths.rs）——GUI / 守护进程 / CLI 共用。
-dirs = "6"
+# 用 "7" 而不是 "6"：Tauri 依赖树里已经有 dirs 7.0.0，"6" 会让依赖树里
+# 同时存在两个 dirs 副本（行为等价，但重复）。
+dirs = "7"
 thiserror = "1"
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
