@@ -121,7 +121,8 @@ pub struct EngineInfo {
 ///
 /// Distinct from [`EngineInfo`], which is the hello-handshake payload:
 /// the handshake carries the protocol version and the start timestamp, this
-/// one carries the live uptime and the tunnel count.
+/// one carries the live uptime and the number of tunnels that are not
+/// stopped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineInfoResponse {
     pub pid: u32,
