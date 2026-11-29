@@ -56,11 +56,5 @@
         "bundleMediaFramework": false
       }
     }
-  },
-  "plugins": {
-    "log": {
-      "level": "Info"
-    },
-    "store": {}
   }
 }
