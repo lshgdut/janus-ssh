@@ -71,8 +71,19 @@ pub enum AppError {
 
     /// An error the peer reported — the engine answering a CLI call, or a
     /// server rejecting a handshake. `kind` is the peer's error type name.
+    ///
+    /// `detail` keeps the peer's *structured* error (spec §5.2 — the
+    /// `--json` consumer needs it, a flat message is not enough). It is
+    /// boxed because `AppError` would otherwise contain itself: a direct
+    /// `Option<AppError>` field is E0072, "recursive type has infinite
+    /// size". `Box` is transparent for serde — the wire shape is
+    /// `{"type":…,"data":{…}}` either way.
     #[error("remote error: {message}")]
-    Remote { kind: String, message: String },
+    Remote {
+        kind: String,
+        message: String,
+        detail: Option<Box<AppError>>,
+    },
 
     // Validation
     #[error("Validation failed: {issues:?}")]

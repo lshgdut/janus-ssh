@@ -12,9 +12,11 @@ use crate::commands::api;
 use crate::domain::{Behavior, PortForward, Profile, TunnelState};
 use crate::error::AppError;
 use crate::ipc::method as methods;
+use crate::ipc::rejection;
 use crate::ipc::role;
 use crate::ipc::{
-    ClientFrame, EngineInfo, EngineInfoResponse, ServerFrame, WireError, PROTOCOL_VERSION,
+    io_err, write_frame, ClientFrame, EngineInfo, EngineInfoResponse, ServerFrame, WireError,
+    PROTOCOL_VERSION,
 };
 use crate::services::services_container::ServicesContainer;
 use crate::settings::AppSettings;
@@ -22,7 +24,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
@@ -57,8 +59,13 @@ impl ServerContext {
 
 /// Bind the engine socket, removing a stale socket file if one is in the way.
 ///
-/// The socket file is 0600 and its directory 0700 (spec §5.4): the token in
-/// the endpoint file is the primary defence, the file mode the second one.
+/// The socket file is 0600 (spec §5.4): the token in the endpoint file is
+/// the primary defence, the file mode the second one.
+///
+/// The *directory* is made private by the engine lock ([`crate::ipc::lock`]),
+/// which runs before the bind. `bind_unix` only creates the directory when
+/// it is missing — it never chmods a directory the caller handed us, or
+/// `bind_unix("/tmp/engine.sock")` would turn `/tmp` into 0700.
 pub fn bind_unix(path: &Path) -> Result<UnixListener, AppError> {
     if path.exists() {
         // A leftover socket from a crashed process. Try to connect: if that
@@ -75,7 +82,6 @@ pub fn bind_unix(path: &Path) -> Result<UnixListener, AppError> {
             path: parent.display().to_string(),
             reason: e.to_string(),
         })?;
-        set_dir_permissions(parent)?;
     }
     let listener = UnixListener::bind(path).map_err(|e| AppError::Io {
         path: path.display().to_string(),
@@ -184,7 +190,7 @@ async fn handle_connection(
         write_frame(
             &mut writer,
             &ServerFrame::HelloRejected {
-                reason: "invalid token".into(),
+                reason: rejection::INVALID_TOKEN.into(),
             },
         )
         .await?;
@@ -196,7 +202,8 @@ async fn handle_connection(
             &mut writer,
             &ServerFrame::HelloRejected {
                 reason: format!(
-                    "protocol mismatch: server {PROTOCOL_VERSION}, client {protocol}"
+                    "{}: server {PROTOCOL_VERSION}, client {protocol}",
+                    rejection::PROTOCOL_MISMATCH
                 ),
             },
         )
@@ -263,13 +270,6 @@ async fn handle_connection(
     }
 }
 
-fn io_err(e: std::io::Error) -> AppError {
-    AppError::Io {
-        path: "<ipc>".into(),
-        reason: e.to_string(),
-    }
-}
-
 /// Methods that change state — the GUI uses them to refresh the frontend.
 fn is_mutating(method: &str) -> bool {
     matches!(
@@ -283,20 +283,6 @@ fn is_mutating(method: &str) -> bool {
             | methods::STOP_ALL_TUNNELS
             | methods::UPDATE_SETTINGS
     )
-}
-
-async fn write_frame<W>(writer: &mut W, frame: &ServerFrame) -> Result<(), AppError>
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut text = serde_json::to_string(frame).map_err(|e| AppError::Encode {
-        path: "<ipc>".into(),
-        reason: e.to_string(),
-    })?;
-    text.push('\n');
-    writer.write_all(text.as_bytes()).await.map_err(io_err)?;
-    writer.flush().await.map_err(io_err)?;
-    Ok(())
 }
 
 /// Dispatch a method name to the shared command bodies.
@@ -447,16 +433,6 @@ struct AliasParams {
 #[derive(serde::Deserialize)]
 struct UpdateSettingsParams {
     settings: AppSettings,
-}
-
-fn set_dir_permissions(path: &Path) -> Result<(), AppError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-        AppError::Io {
-            path: path.display().to_string(),
-            reason: e.to_string(),
-        }
-    })
 }
 
 fn set_file_permissions(path: &Path, mode: u32) -> Result<(), AppError> {
