@@ -1,0 +1,202 @@
+//! The clap command tree.
+//!
+//! Pure type definitions — no behaviour lives here. `cli/mod.rs` parses
+//! into these types and dispatches them.
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "janus-ssh",
+    version,
+    about = "SSH tunnel manager",
+    disable_help_subcommand = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Manage tunnel profiles.
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCommand,
+    },
+    /// Manage tunnels.
+    Tunnel {
+        #[command(subcommand)]
+        cmd: TunnelCommand,
+    },
+    /// Show and change application settings.
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCommand,
+    },
+    /// Inspect hosts in ~/.ssh/config.
+    Host {
+        #[command(subcommand)]
+        cmd: HostCommand,
+    },
+    /// Manage the headless engine daemon.
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCommand,
+    },
+    /// Run the headless engine daemon.
+    #[command(hide = true)]
+    Serve {
+        /// Exit after this many idle seconds (0 = never).
+        #[arg(long, default_value_t = 60)]
+        idle_timeout: u64,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileCommand {
+    /// List all profiles.
+    List {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one profile in detail.
+    Show {
+        /// Profile name or UUID.
+        target: String,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a profile.
+    Add {
+        /// Profile name.
+        #[arg(long)]
+        name: String,
+        /// SSH host alias from ~/.ssh/config.
+        #[arg(long)]
+        host: String,
+        /// Port forward — `local_port:remote_port`, `local_port:remote_host:remote_port`
+        /// or `local_host:local_port:remote_host:remote_port`. Repeatable.
+        #[arg(long = "forward", value_name = "SPEC")]
+        forward: Vec<String>,
+        /// Set a scalar field, e.g. `behavior.auto_reconnect=false`.
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Modify a profile.
+    Edit {
+        /// Profile name or UUID.
+        target: String,
+        /// Set a scalar field, e.g. `name=prod`.
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Add a port forward. Repeatable.
+        #[arg(long = "add-forward", value_name = "SPEC")]
+        add_forward: Vec<String>,
+        /// Remove the forward with this local port.
+        #[arg(long = "remove-forward", value_name = "LOCAL_PORT")]
+        remove_forward: Vec<u16>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a profile.
+    Rm {
+        /// Profile name or UUID.
+        target: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Duplicate a profile.
+    Duplicate {
+        /// Profile name or UUID.
+        target: String,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TunnelCommand {
+    /// Start a tunnel.
+    Start {
+        /// Profile name or UUID.
+        target: String,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a tunnel.
+    Stop {
+        /// Profile name or UUID.
+        target: String,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop all tunnels.
+    StopAll {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show tunnel status.
+    Status {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SettingsCommand {
+    /// Show the current settings.
+    Show {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a setting, e.g. `general.theme=Dark`.
+    Set {
+        /// `dotted.key=value` pairs. Repeatable.
+        #[arg(value_name = "KEY=VALUE")]
+        assignment: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HostCommand {
+    /// List hosts from ~/.ssh/config.
+    List {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Test connectivity to a host.
+    Test {
+        /// SSH host alias.
+        alias: String,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    /// Show daemon / engine status.
+    Status {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the daemon.
+    Stop,
+}
