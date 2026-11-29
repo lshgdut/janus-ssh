@@ -2,6 +2,11 @@
 //!
 //! `host` 只读 `~/.ssh/config` —— 不碰引擎、不碰 JSON 文件（spec §7.3）。
 //! 所以这里没有临时数据目录：读的就是本机的 ssh 配置。
+//!
+//! 这里只断言**每台机器上都成立**的部分。"本机有没有 ~/.ssh/config"决定
+//! 的那两条分支（"不在配置里"和"压根没有配置"）确定地测在
+//! `tests/cli_host_config.rs` 里 —— 那个文件把 `HOME` 指到临时目录，所以两条
+//! 分支各自都能跑到，不依赖跑测试的机器长什么样。
 
 use janus_ssh_lib::cli::{run, CliOutcome};
 
@@ -30,27 +35,21 @@ fn the_host_commands_read_the_ssh_config() {
 /// 名字里带着一串随机字符：它不会撞上任何真实机器的 config。
 const NO_SUCH_ALIAS: &str = "janus-ssh-no-such-alias-4f2a9c";
 
-/// 这台机器的 SSH config —— 没有就是 `None`。
-///
-/// `host` 读的是本机的配置，所以"这个 alias 不在配置里"和"这台机器
-/// 压根没有配置"是两回事，测试要分开说。
-fn ssh_config() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let path = std::path::PathBuf::from(home).join(".ssh/config");
-    path.is_file().then_some(path)
-}
-
 #[test]
 fn an_alias_that_the_config_does_not_define_is_its_own_error() {
     // "这个 alias 不存在"和"这个 host 不可达"是两回事：拼错的 alias
     // 以前会走到 ssh 那里变成 "Could not resolve hostname"，然后被当成
     // "不可达"报出来 —— 脚本分不出自己拼错了还是机器真的挂了。
+    //
+    // 这台机器有没有 ~/.ssh/config 决定了答案是哪一个（"不在配置里"还是
+    // "压根没有配置"）—— 那是两个不同的错误，各自在
+    // `tests/cli_host_config.rs` 里确定地测。这里钉住的是两条分支都成立的
+    // 部分：这是一个运行时错误（退出码 1），而且消息说的是哪一件事。
     let outcome = run_argv(&["host", "test", NO_SUCH_ALIAS]);
     assert_eq!(outcome.exit_code, 1, "stderr: {}", outcome.stderr);
 
-    match ssh_config() {
-        // 有配置：这个名字就是不在里面。
-        Some(_) => {
+    match outcome.kind.as_deref() {
+        Some("SshHostUnknown") => {
             assert!(
                 outcome.stderr.contains("unknown host alias"),
                 "stderr: {}",
@@ -61,17 +60,15 @@ fn an_alias_that_the_config_does_not_define_is_its_own_error() {
                 "stderr: {}",
                 outcome.stderr
             );
-            assert_eq!(outcome.kind.as_deref(), Some("SshHostUnknown"));
         }
-        // 没有配置：没有东西可比对，答案不能是"你拼错了"。
-        None => {
+        Some("SshConfigMissing") => {
             assert!(
                 outcome.stderr.contains("no SSH config"),
                 "stderr: {}",
                 outcome.stderr
             );
-            assert_eq!(outcome.kind.as_deref(), Some("SshConfigMissing"));
         }
+        other => panic!("unexpected error kind: {other:?}"),
     }
 }
 
