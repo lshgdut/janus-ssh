@@ -69,6 +69,11 @@ pub enum AppError {
     #[error("unknown IPC method: {method}")]
     UnknownMethod { method: String },
 
+    /// An error the peer reported — the engine answering a CLI call, or a
+    /// server rejecting a handshake. `kind` is the peer's error type name.
+    #[error("remote error: {message}")]
+    Remote { kind: String, message: String },
+
     // Validation
     #[error("Validation failed: {issues:?}")]
     Validation { issues: Vec<String> },

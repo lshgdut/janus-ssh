@@ -6,14 +6,30 @@
 //! The endpoint file (`<data_dir>/run/engine.json`) tells the CLI where to
 //! connect and carries the auth token.
 
+// The socket transport is a Unix domain socket. Windows uses a 127.0.0.1
+// port instead (spec §5.1) — that transport does not exist yet, so the
+// socket layer is Unix-only for now. The frame types and the method
+// vocabulary below are transport-independent and always available.
+#[cfg(unix)]
+pub mod client;
 pub mod endpoint;
 pub mod lock;
+#[cfg(unix)]
+pub mod server;
 
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on incompatible frame changes.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Process roles (spec §4.1).
+pub mod role {
+    /// The Tauri GUI process.
+    pub const GUI: &str = "gui";
+    /// The headless daemon process.
+    pub const DAEMON: &str = "daemon";
+}
 
 /// Method names — the wire vocabulary (spec §5.3).
 ///
@@ -46,8 +62,17 @@ pub mod method {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
-    /// First frame of a connection — must carry the endpoint token.
-    Hello { token: String },
+    /// First frame of a connection — must carry the endpoint token and the
+    /// protocol version the client speaks.
+    ///
+    /// `protocol` defaults to 0 when it is missing: a client that does not
+    /// say which version it speaks speaks an unknown one, and the server
+    /// answers with a clean `hello_rejected` instead of a decode error.
+    Hello {
+        token: String,
+        #[serde(default)]
+        protocol: u32,
+    },
     /// A method invocation.
     Call {
         id: u64,
