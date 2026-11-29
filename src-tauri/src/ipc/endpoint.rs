@@ -91,9 +91,17 @@ impl Endpoint {
         if endpoint.version != ENDPOINT_VERSION {
             // 版本太新要和 IO 错误分开 —— CLI 得靠它区分"引擎版本太新"和
             // "没有引擎"，否则会报出误导性的 engine busy。
-            return Err(AppError::SchemaVersionTooNew {
-                found: endpoint.version as i32,
-                supported: ENDPOINT_VERSION as i32,
+            // 版本太旧是两回事：那是旧引擎留下的文件，两种情况不能混为一谈。
+            return Err(if endpoint.version > ENDPOINT_VERSION {
+                AppError::SchemaVersionTooNew {
+                    found: endpoint.version as i32,
+                    supported: ENDPOINT_VERSION as i32,
+                }
+            } else {
+                AppError::SchemaVersionTooOld {
+                    found: endpoint.version as i32,
+                    supported: ENDPOINT_VERSION as i32,
+                }
             });
         }
         Ok(endpoint)

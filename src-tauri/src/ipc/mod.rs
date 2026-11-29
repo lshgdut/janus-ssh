@@ -1,13 +1,15 @@
 //! Local engine IPC.
 //!
-//! Transport: a Unix domain socket on macOS/Linux, a 127.0.0.1 ephemeral port
-//! on Windows. Both carry newline-delimited JSON frames.
+//! Transport: a Unix domain socket. The Windows TCP fallback described in the
+//! design spec is **not implemented** — `client` and `server` are
+//! `#[cfg(unix)]`, so on Windows the engine has no IPC transport yet.
 //!
-//! The endpoint file (`<data_dir>/run/engine.json`) tells the CLI where to
-//! connect and carries the auth token.
+//! Frames are newline-delimited JSON. The endpoint file
+//! (`<data_dir>/run/engine.json`) tells the CLI where to connect and carries
+//! the auth token.
 
-// The socket transport is a Unix domain socket. Windows uses a 127.0.0.1
-// port instead (spec §5.1) — that transport does not exist yet, so the
+// The socket transport is a Unix domain socket. The spec (§5.1) describes a
+// 127.0.0.1 port for Windows — that transport does not exist yet, so the
 // socket layer is Unix-only for now. The frame types and the method
 // vocabulary below are transport-independent and always available.
 #[cfg(unix)]
@@ -19,6 +21,8 @@ pub mod server;
 
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// Wire protocol version. Bump on incompatible frame changes.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -29,6 +33,19 @@ pub mod role {
     pub const GUI: &str = "gui";
     /// The headless daemon process.
     pub const DAEMON: &str = "daemon";
+}
+
+/// The words a `hello_rejected` reason carries.
+///
+/// The client turns them into a `kind` so a caller never has to match on the
+/// message text. They are part of the wire contract — the server writes them,
+/// the client reads them, so they live here instead of being spelled out on
+/// both sides.
+pub mod rejection {
+    /// The peer presented the wrong auth token.
+    pub const INVALID_TOKEN: &str = "invalid token";
+    /// The peer speaks a different protocol version.
+    pub const PROTOCOL_MISMATCH: &str = "protocol mismatch";
 }
 
 /// Method names — the wire vocabulary (spec §5.3).
@@ -156,5 +173,38 @@ impl WireError {
             message: err.to_string(),
             detail: Some(err.clone()),
         }
+    }
+}
+
+// --- frame transport ---
+
+/// Encode one frame and write it as a single NDJSON line.
+///
+/// Both ends of the protocol write frames — the encoding *is* the contract
+/// between the two processes, so there is exactly one implementation of it.
+/// Two copies would let one side drift (a changed newline, a missing
+/// flush) and the failure would only show up at runtime, on the wire.
+#[cfg(unix)]
+pub async fn write_frame<W, F>(writer: &mut W, frame: &F) -> Result<(), AppError>
+where
+    W: AsyncWrite + Unpin,
+    F: Serialize,
+{
+    let mut text = serde_json::to_string(frame).map_err(|e| AppError::Encode {
+        path: "<ipc>".into(),
+        reason: e.to_string(),
+    })?;
+    text.push('\n');
+    writer.write_all(text.as_bytes()).await.map_err(io_err)?;
+    writer.flush().await.map_err(io_err)?;
+    Ok(())
+}
+
+/// Map a socket I/O error into the app's single error type.
+#[cfg(unix)]
+pub fn io_err(e: std::io::Error) -> AppError {
+    AppError::Io {
+        path: "<ipc>".into(),
+        reason: e.to_string(),
     }
 }

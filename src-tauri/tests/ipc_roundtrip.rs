@@ -1,8 +1,14 @@
+#![cfg(unix)]
 //! IPC 端到端：真 server + 真 client 走完一轮。
 //!
 //! 这里跑的是真正的 Unix socket —— 不是 mock。握手、方法分派、错误回传
 //! 都是线格式，任何一端改了形状这个文件就会红。
+//!
+//! 整个文件是 `#[cfg(unix)]`：`ipc::client` / `ipc::server` 只在 Unix 上存在
+//! （Windows 的 TCP 传输还没实现），不加这个属性，`cargo test` 在 Windows 上
+//! 会直接编译失败（unresolved import）。
 
+use janus_ssh_lib::error::AppError;
 use janus_ssh_lib::ipc::client::IpcClient;
 use janus_ssh_lib::ipc::method;
 use janus_ssh_lib::ipc::server::{bind_unix, generate_token, serve, ServerContext};
@@ -212,6 +218,50 @@ async fn unknown_method_returns_an_error() {
         err.to_string().contains("unknown IPC method"),
         "got: {err}"
     );
+}
+
+#[tokio::test]
+async fn every_method_constant_has_a_dispatch_branch() {
+    // 少一个分派分支不会编译失败 —— 它只在运行时变成 "unknown IPC method"。
+    // 所以这里把 16 个方法常量全跑一遍，断言没有一个走不通。
+    //
+    // 用 GUI 角色：`engine_shutdown` 只有 daemon 角色能调，用 GUI 角色时它
+    // 报角色错误而不是把服务器关掉 —— 后面的方法才有机会跑到。
+    let mut server = start_server_with_role("gui").await;
+
+    let methods = [
+        method::LIST_PROFILES,
+        method::CREATE_PROFILE,
+        method::UPDATE_PROFILE,
+        method::DELETE_PROFILE,
+        method::DUPLICATE_PROFILE,
+        method::LIST_TUNNELS,
+        method::START_TUNNEL,
+        method::STOP_TUNNEL,
+        method::STOP_ALL_TUNNELS,
+        method::LIST_SSH_HOSTS,
+        method::RESOLVE_SSH_HOST,
+        method::TEST_SSH_CONNECTION,
+        method::GET_SETTINGS,
+        method::UPDATE_SETTINGS,
+        method::ENGINE_INFO,
+        method::ENGINE_SHUTDOWN,
+    ];
+
+    for m in methods {
+        // 参数是空的：有的方法会因此报参数错误，有的会正常返回 —— 都不要紧。
+        // 唯一要排除的是 "unknown method"，它说明这个常量没有分派分支。
+        if let Err(err) = server.client.call(m, json!({})).await {
+            let unknown = match &err {
+                AppError::Remote { kind, detail, .. } => {
+                    kind == "UnknownMethod"
+                        || matches!(detail.as_deref(), Some(AppError::UnknownMethod { .. }))
+                }
+                _ => false,
+            };
+            assert!(!unknown, "method `{m}` has no dispatch branch: {err:?}");
+        }
+    }
 }
 
 #[tokio::test]

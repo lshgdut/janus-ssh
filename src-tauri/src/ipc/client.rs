@@ -5,10 +5,13 @@
 //! asks a question and prints the answer.
 
 use crate::error::AppError;
-use crate::ipc::{ClientFrame, EngineInfo, ServerFrame, WireError, PROTOCOL_VERSION};
+use crate::ipc::rejection;
+use crate::ipc::{
+    io_err, write_frame, ClientFrame, EngineInfo, ServerFrame, WireError, PROTOCOL_VERSION,
+};
 use serde_json::Value;
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 
 /// A connected engine.
@@ -55,10 +58,23 @@ impl IpcClient {
             ServerFrame::HelloOk { engine } => engine,
             ServerFrame::HelloRejected { reason } => {
                 // The engine turned us away — a wrong token or a protocol
-                // version it does not speak.
+                // version it does not speak. The distinction belongs in
+                // `kind`: a caller must not have to match on the message
+                // text to tell "your token is wrong" from "your protocol
+                // version is wrong".
+                let kind = if reason.contains(rejection::INVALID_TOKEN) {
+                    "InvalidToken"
+                } else if reason.contains(rejection::PROTOCOL_MISMATCH) {
+                    "ProtocolMismatch"
+                } else {
+                    "HelloRejected"
+                };
                 return Err(AppError::Remote {
-                    kind: "HelloRejected".into(),
+                    kind: kind.to_string(),
                     message: format!("handshake rejected: {reason}"),
+                    // A rejection carries no structured error — there is no
+                    // method call behind it that could have failed.
+                    detail: None,
                 });
             }
             other => {
@@ -129,9 +145,13 @@ impl IpcClient {
                         message: "unknown error".into(),
                         detail: None,
                     });
+                    // The structured error is kept, not thrown away: spec §5.2
+                    // sends `detail` for the `--json` consumer, and a flat
+                    // message alone cannot be re-serialized by the CLI.
                     return Err(AppError::Remote {
                         kind: wire.kind,
                         message: wire.message,
+                        detail: wire.detail.map(Box::new),
                     });
                 }
                 // Skip frames for other ids and handshake leftovers.
@@ -139,25 +159,4 @@ impl IpcClient {
             }
         }
     }
-}
-
-fn io_err(e: std::io::Error) -> AppError {
-    AppError::Io {
-        path: "<ipc>".into(),
-        reason: e.to_string(),
-    }
-}
-
-async fn write_frame<W>(writer: &mut W, frame: &ClientFrame) -> Result<(), AppError>
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut text = serde_json::to_string(frame).map_err(|e| AppError::Encode {
-        path: "<ipc>".into(),
-        reason: e.to_string(),
-    })?;
-    text.push('\n');
-    writer.write_all(text.as_bytes()).await.map_err(io_err)?;
-    writer.flush().await.map_err(io_err)?;
-    Ok(())
 }

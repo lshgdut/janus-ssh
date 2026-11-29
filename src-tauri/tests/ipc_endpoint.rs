@@ -377,6 +377,30 @@ fn reading_an_endpoint_with_a_future_version_is_an_error() {
 }
 
 #[test]
+fn reading_an_endpoint_with_an_older_version_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ep = sample_endpoint();
+    ep.version = 0;
+    std::fs::write(
+        Endpoint::path(dir.path()),
+        serde_json::to_vec_pretty(&ep).unwrap(),
+    )
+    .unwrap();
+    let err = Endpoint::read(dir.path()).unwrap_err();
+    // "太旧"和"太新"是两回事 —— 旧引擎留下的文件不能报成"引擎版本太新"。
+    assert!(
+        matches!(
+            err,
+            AppError::SchemaVersionTooOld {
+                found: 0,
+                supported: 1
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
+#[test]
 fn writing_an_endpoint_leaves_no_temp_file_behind() {
     let dir = tempfile::tempdir().unwrap();
     sample_endpoint().write(dir.path()).unwrap();
