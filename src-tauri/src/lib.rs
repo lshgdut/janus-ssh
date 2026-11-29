@@ -1,5 +1,4 @@
 pub mod app_paths;
-#[cfg(feature = "gui")]
 pub mod commands;
 pub mod domain;
 pub mod engine;
