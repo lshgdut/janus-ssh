@@ -1,0 +1,310 @@
+//! IPC 端到端：真 server + 真 client 走完一轮。
+//!
+//! 这里跑的是真正的 Unix socket —— 不是 mock。握手、方法分派、错误回传
+//! 都是线格式，任何一端改了形状这个文件就会红。
+
+use janus_ssh_lib::ipc::client::IpcClient;
+use janus_ssh_lib::ipc::method;
+use janus_ssh_lib::ipc::server::{bind_unix, generate_token, serve, ServerContext};
+use janus_ssh_lib::ipc::ServerFrame;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+use std::time::Duration;
+
+const TEST_TOKEN: &str = "test-token";
+
+/// A running server plus a client that already completed the handshake.
+struct TestServer {
+    /// The shutdown sender — dropping it stops the accept loop, so the
+    /// server has to keep it alive for as long as the test runs.
+    _shutdown: watch::Sender<bool>,
+    socket: PathBuf,
+    client: IpcClient,
+    /// The engine's data directory — the engine owns it.
+    _data_dir: TempDir,
+}
+
+/// Start a server with the given role and connect a client to it.
+async fn start_server_with_role(role: &str) -> TestServer {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let svc = janus_ssh_lib::engine::bootstrap(data_dir.path()).await.unwrap();
+
+    let socket = dir.path().join("engine.sock");
+    let listener = bind_unix(&socket).unwrap();
+
+    let ctx = Arc::new(ServerContext {
+        engine: Arc::new(svc),
+        role: role.into(),
+        started_at: chrono::Utc::now(),
+        token: TEST_TOKEN.into(),
+        on_mutated: None,
+    });
+
+    let (shutdown, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        serve(listener, ctx, rx).await;
+    });
+
+    // 等待 socket 出现
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let client = IpcClient::connect_unix(&socket, TEST_TOKEN).await.unwrap();
+    TestServer {
+        _shutdown: shutdown,
+        socket,
+        client,
+        _data_dir: data_dir,
+    }
+}
+
+/// Start a daemon-role server.
+async fn start_server() -> TestServer {
+    start_server_with_role("daemon").await
+}
+
+#[tokio::test]
+async fn hello_returns_engine_info() {
+    let server = start_server().await;
+    let info = server.client.info().clone();
+    assert_eq!(info.role, "daemon");
+    assert_eq!(info.protocol, janus_ssh_lib::ipc::PROTOCOL_VERSION);
+    assert_eq!(info.pid, std::process::id());
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn wrong_token_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let svc = janus_ssh_lib::engine::bootstrap(data_dir.path()).await.unwrap();
+    let sock_path = dir.path().join("engine.sock");
+    let listener = bind_unix(&sock_path).unwrap();
+    let ctx = Arc::new(ServerContext {
+        engine: Arc::new(svc),
+        role: "daemon".into(),
+        started_at: chrono::Utc::now(),
+        token: "right-token".into(),
+        on_mutated: None,
+    });
+    let (_tx, rx) = watch::channel(false);
+    tokio::spawn(async move { serve(listener, ctx, rx).await; });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let err = IpcClient::connect_unix(&sock_path, "wrong-token")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("rejected"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_client_speaking_another_protocol_version_is_rejected() {
+    let server = start_server().await;
+
+    // A raw client — `IpcClient` always sends the current protocol version,
+    // so the mismatch has to be hand-made.
+    let stream = tokio::net::UnixStream::connect(&server.socket).await.unwrap();
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(reader);
+    let hello = json!({
+        "type": "hello",
+        "token": TEST_TOKEN,
+        "protocol": janus_ssh_lib::ipc::PROTOCOL_VERSION + 1,
+    });
+    writer
+        .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let frame: ServerFrame = serde_json::from_str(line.trim()).unwrap();
+    match frame {
+        ServerFrame::HelloRejected { reason } => {
+            assert!(
+                reason.contains("protocol"),
+                "the rejection must name the protocol, got: {reason}"
+            );
+        }
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn create_and_list_profiles_over_ipc() {
+    let mut server = start_server().await;
+
+    let created = server
+        .client
+        .call(
+            method::CREATE_PROFILE,
+            json!({
+                "name": "alpha",
+                "ssh_host_alias": "example",
+                "forwards": [],
+                "behavior": { "enabled": true, "auto_reconnect": true, "auto_start": false },
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(created["name"], "alpha");
+
+    let listed = server
+        .client
+        .call(method::LIST_PROFILES, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_method_returns_an_error() {
+    let mut server = start_server().await;
+    let err = server
+        .client
+        .call("no_such_method", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown IPC method"),
+        "got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn profile_not_found_is_reported_with_its_message() {
+    let mut server = start_server().await;
+    let missing = uuid::Uuid::new_v4().to_string();
+    let err = server
+        .client
+        .call(method::DELETE_PROFILE, json!({ "id": missing }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("profile not found"), "got: {err}");
+}
+
+#[tokio::test]
+async fn settings_round_trip_over_ipc() {
+    let mut server = start_server().await;
+
+    let mut settings = server
+        .client
+        .call(method::GET_SETTINGS, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(settings["general"]["theme"], "System");
+
+    settings["general"]["show_menu_bar_icon"] = Value::Bool(false);
+    server
+        .client
+        .call(method::UPDATE_SETTINGS, json!({ "settings": settings }))
+        .await
+        .unwrap();
+
+    let after = server
+        .client
+        .call(method::GET_SETTINGS, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(after["general"]["show_menu_bar_icon"], false);
+}
+
+#[tokio::test]
+async fn engine_info_returns_the_live_summary_not_the_handshake_payload() {
+    let mut server = start_server().await;
+
+    let value = server
+        .client
+        .call(method::ENGINE_INFO, json!({}))
+        .await
+        .unwrap();
+
+    assert_eq!(value["role"], "daemon");
+    assert_eq!(
+        value["pid"].as_u64(),
+        Some(u64::from(std::process::id())),
+        "the pid must be the engine's"
+    );
+    assert!(value["uptime_ms"].is_u64(), "got: {value}");
+    assert_eq!(value["tunnel_count"], 0);
+
+    // `EngineInfoResponse` is not `EngineInfo` — mixing the two up would
+    // ship the wrong shape to the CLI.
+    assert!(value.get("protocol").is_none(), "got: {value}");
+    assert!(value.get("started_at").is_none(), "got: {value}");
+}
+
+#[tokio::test]
+async fn engine_shutdown_is_refused_for_the_gui_role() {
+    let mut server = start_server_with_role("gui").await;
+    let err = server
+        .client
+        .call(method::ENGINE_SHUTDOWN, json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("daemon"),
+        "the error must say which role accepts the call, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn engine_shutdown_stops_the_server() {
+    let mut server = start_server_with_role("daemon").await;
+
+    let value = server
+        .client
+        .call(method::ENGINE_SHUTDOWN, json!({}))
+        .await
+        .unwrap();
+    assert!(value.is_null(), "got: {value}");
+
+    // The accept loop stops — a new connection must be refused.
+    for _ in 0..100 {
+        if tokio::net::UnixStream::connect(&server.socket).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the server kept accepting connections after engine_shutdown");
+}
+
+#[tokio::test]
+async fn the_socket_file_is_private() {
+    let server = start_server().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&server.socket).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "the engine socket must be 0600 (spec §5.4)"
+        );
+    }
+}
+
+#[test]
+fn generate_token_is_random_hex() {
+    let a = generate_token();
+    let b = generate_token();
+    assert_eq!(a.len(), 64, "32 bytes, hex-encoded");
+    assert!(
+        a.chars().all(|c| c.is_ascii_hexdigit()),
+        "the token must be hex, got: {a}"
+    );
+    assert_ne!(a, b, "two tokens must not collide");
+}
