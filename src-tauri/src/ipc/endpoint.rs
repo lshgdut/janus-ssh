@@ -59,14 +59,12 @@ impl Endpoint {
             reason: e.to_string(),
         })?;
 
-        {
-            // Any early return has to take the temp file with it — a leftover
-            // `.engine.json.tmp` is litter that the next write would
-            // truncate anyway.
-            if let Err(e) = write_tmp_file(&tmp_path, &bytes) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
+        // Any early return has to take the temp file with it — a leftover
+        // `.engine.json.tmp` is litter that the next write would truncate
+        // anyway.
+        if let Err(e) = write_tmp_file(&tmp_path, &bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
 
         // The rename carries the temp file's 0600 mode over to the target.

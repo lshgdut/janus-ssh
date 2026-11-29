@@ -385,7 +385,7 @@ fn encode<T: serde::Serialize>(value: T) -> Result<Value, AppError> {
 ///
 /// Distinct from [`EngineInfo`], the handshake payload: that one carries the
 /// protocol version and the start timestamp, this one the uptime and the
-/// number of running tunnels.
+/// number of tunnels that are not stopped.
 async fn engine_info(ctx: &ServerContext) -> Result<EngineInfoResponse, AppError> {
     let tunnels = ctx.engine.tunnel_service.list().await;
     let tunnel_count = tunnels
