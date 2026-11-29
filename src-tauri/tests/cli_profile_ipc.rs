@@ -7,141 +7,20 @@
 //! 整个文件是 `#[cfg(unix)]`：`ipc::client` / `ipc::server` 只在 Unix 上存在
 //! （Windows 的 TCP 传输还没实现）。
 
+mod support;
+
 use janus_ssh_lib::cli::engine_link::EngineLink;
 use janus_ssh_lib::cli::run;
 use janus_ssh_lib::error::AppError;
 use janus_ssh_lib::ipc::endpoint::{Endpoint, ENDPOINT_VERSION};
-use janus_ssh_lib::ipc::server::{bind_unix, generate_token, serve, ServerContext};
 use janus_ssh_lib::ipc::PROTOCOL_VERSION;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use support::{env_guard, Engine};
 use std::time::Duration;
-use tokio::sync::watch;
-
-/// `JANUS_DATA_DIR` 是**进程级**的环境变量 —— 同一文件里的测试不能并行跑。
-/// 每个碰它的测试都先拿这把锁。
-static ENV: Mutex<()> = Mutex::new(());
-
-/// Take the environment lock, ignoring a poisoned one.
-fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-    ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// A running engine, on its own thread with its own runtime.
-///
-/// The CLI builds a runtime of its own, and `Runtime::block_on` panics when
-/// called from inside another runtime — so the engine cannot share the test's
-/// runtime, and the test cannot be a `#[tokio::test]`.
-struct Engine {
-    data_dir: tempfile::TempDir,
-    socket_dir: tempfile::TempDir,
-    shutdown: watch::Sender<bool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Engine {
-    fn start() -> Engine {
-        let data_dir = tempfile::tempdir().unwrap();
-        let socket_dir = tempfile::tempdir().unwrap();
-        let socket = socket_dir.path().join("engine.sock");
-        let data_path = data_dir.path().to_path_buf();
-
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async move {
-                let svc = janus_ssh_lib::engine::bootstrap(&data_path).await.unwrap();
-                let listener = bind_unix(&socket).unwrap();
-                let token = generate_token();
-                let ctx = Arc::new(ServerContext {
-                    engine: Arc::new(svc),
-                    role: "daemon".into(),
-                    started_at: chrono::Utc::now(),
-                    token: token.clone(),
-                    on_mutated: None,
-                });
-
-                // Wait for the socket to exist before announcing the endpoint
-                // — the CLI connects the moment it sees the endpoint file.
-                for _ in 0..200 {
-                    if socket.exists() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-
-                Endpoint {
-                    version: ENDPOINT_VERSION,
-                    pid: std::process::id(),
-                    role: "daemon".into(),
-                    transport: "unix".into(),
-                    addr: socket.to_string_lossy().into_owned(),
-                    token,
-                    started_at: chrono::Utc::now(),
-                }
-                .write(&data_path.join("run"))
-                .unwrap();
-
-                serve(listener, ctx, shutdown_rx).await;
-            });
-        });
-
-        Engine {
-            data_dir,
-            socket_dir,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-
-    /// Wait until the engine has announced itself.
-    fn wait_for_endpoint(&self) {
-        let path = self.endpoint_path();
-        for _ in 0..500 {
-            if path.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("the engine never wrote its endpoint file");
-    }
-
-    /// The engine's registration file.
-    fn endpoint_path(&self) -> PathBuf {
-        self.data_dir.path().join("run").join("engine.json")
-    }
-
-    /// Rewrite the registration file — as if the CLI's copy were stale.
-    fn rewrite_endpoint(&self, change: impl FnOnce(&mut Endpoint)) {
-        let run_dir = self.data_dir.path().join("run");
-        let mut endpoint = Endpoint::read(&run_dir).unwrap();
-        change(&mut endpoint);
-        endpoint.write(&run_dir).unwrap();
-    }
-
-    /// A socket path nothing listens on.
-    fn dead_socket(&self) -> String {
-        self.socket_dir
-            .path()
-            .join("dead.sock")
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    /// Stop the engine and wait for its thread to finish.
-    fn stop(mut self) {
-        let _ = self.shutdown.send(true);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
 
 #[test]
 fn the_cli_asks_the_engine_when_one_is_running() {
     let _guard = env_guard();
     let engine = Engine::start();
-    engine.wait_for_endpoint();
 
     std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
 
@@ -235,7 +114,6 @@ fn the_cli_asks_the_engine_when_one_is_running() {
 fn a_live_engine_that_rejects_our_token_keeps_its_registration() {
     let _guard = env_guard();
     let engine = Engine::start();
-    engine.wait_for_endpoint();
 
     std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
 
@@ -293,7 +171,6 @@ fn a_live_engine_that_rejects_our_token_keeps_its_registration() {
 fn a_live_engine_that_speaks_another_protocol_keeps_its_registration() {
     let _guard = env_guard();
     let engine = Engine::start();
-    engine.wait_for_endpoint();
 
     std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
 
@@ -341,7 +218,6 @@ fn a_live_engine_that_speaks_another_protocol_keeps_its_registration() {
 fn a_dead_engines_stale_registration_is_cleaned_up() {
     let _guard = env_guard();
     let engine = Engine::start();
-    engine.wait_for_endpoint();
 
     std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
 
