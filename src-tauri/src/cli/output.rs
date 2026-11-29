@@ -21,18 +21,15 @@ pub fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     }
 
     let mut out = String::new();
-    push_row(
-        &mut out,
-        &widths,
-        headers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
-    );
+    let header_cells: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+    push_row(&mut out, &widths, &header_cells);
     for row in rows {
-        push_row(&mut out, &widths, row.clone());
+        push_row(&mut out, &widths, row);
     }
     out
 }
 
-fn push_row(out: &mut String, widths: &[usize], cells: Vec<String>) {
+fn push_row(out: &mut String, widths: &[usize], cells: &[String]) {
     let mut line = String::new();
     for (i, cell) in cells.iter().enumerate() {
         if i > 0 {
@@ -51,6 +48,11 @@ fn push_row(out: &mut String, widths: &[usize], cells: Vec<String>) {
 }
 
 /// Serialize a value as a single JSON line (no trailing newline).
+///
+/// A `serde_json::Value` is always serializable — a non-finite float is
+/// already `Value::Null` — so this cannot fail. Panicking on the impossible
+/// is better than silently emitting `null`, which would look like a valid
+/// (but wrong) payload to whoever parses it.
 pub fn json_line(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+    serde_json::to_string(value).expect("Value is always serializable")
 }

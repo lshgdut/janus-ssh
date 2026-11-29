@@ -8,7 +8,12 @@ fn main() {
     if janus_ssh_lib::cli::is_cli_invocation(&argv) {
         // Windows release builds have no console (windows_subsystem = "windows").
         // Attach to the parent console so the CLI can print.
-        janus_ssh_lib::cli::attach_parent_console();
+        if !janus_ssh_lib::cli::attach_parent_console() {
+            // Windows only: there is no parent console (started from Explorer,
+            // a service, …). The CLI has no output channel — say so rather
+            // than exiting in silence.
+            eprintln!("janus-ssh: no console available; output may be lost");
+        }
 
         let outcome = janus_ssh_lib::cli::run(argv);
         print!("{}", outcome.stdout);

@@ -3,6 +3,7 @@
 use janus_ssh_lib::cli::output::{json_line, render_table};
 use janus_ssh_lib::cli::resolve::resolve_target;
 use janus_ssh_lib::domain::{Behavior, Profile};
+use janus_ssh_lib::error::AppError;
 
 fn profile(name: &str) -> Profile {
     Profile {
@@ -53,6 +54,43 @@ fn table_renders_columns() {
 }
 
 #[test]
+fn a_row_wider_than_its_header_widens_the_column() {
+    // The header is shorter than the cell below it — the column must grow to
+    // fit the *widest* cell, otherwise the columns stop lining up.
+    let out = render_table(
+        &["NAME", "ID"],
+        &[vec!["a-much-longer-name".to_string(), "x".to_string()]],
+    );
+    let mut lines = out.lines();
+    let header = lines.next().expect("a header line");
+    let row = lines.next().expect("a row line");
+    assert!(header.starts_with("NAME"));
+    assert_eq!(row, "a-much-longer-name  x");
+    assert_eq!(
+        header.find("ID"),
+        row.find('x'),
+        "the columns must still line up: {header:?} / {row:?}"
+    );
+}
+
+#[test]
+fn a_row_with_more_cells_than_the_header_keeps_every_cell() {
+    // More cells than headers: the extra cell must still be printed.
+    let out = render_table(&["NAME"], &[vec!["alpha".to_string(), "extra".to_string()]]);
+    let mut lines = out.lines();
+    let header = lines.next().expect("a header line");
+    let row = lines.next().expect("a row line");
+    assert_eq!(header, "NAME");
+    assert_eq!(row, "alpha  extra");
+}
+
+#[test]
+fn an_empty_table_still_renders_the_header() {
+    let out = render_table(&["NAME", "ID"], &[]);
+    assert_eq!(out, "NAME  ID\n");
+}
+
+#[test]
 fn json_line_is_one_line() {
     let text = json_line(&serde_json::json!({ "a": 1 }));
     assert!(!text.contains('\n'));
@@ -72,7 +110,44 @@ fn resolve_by_name_and_by_id() {
 fn resolve_rejects_unknown_target() {
     let p = profile("alpha");
     let err = resolve_target(std::slice::from_ref(&p), "nope").unwrap_err();
-    assert!(err.contains("not found"), "got: {err}");
+    assert!(
+        matches!(&err, AppError::ProfileNotFound { .. }),
+        "got: {err:?}"
+    );
+    assert!(err.to_string().contains("not found"), "got: {err}");
+}
+
+#[test]
+fn resolve_rejects_a_uuid_that_parses_but_has_no_profile() {
+    // The UUID is syntactically valid but no profile carries that id — the
+    // caller must be able to tell this apart from "not a uuid at all".
+    let p = profile("alpha");
+    let missing = uuid::Uuid::new_v4();
+    let err = resolve_target(std::slice::from_ref(&p), &missing.to_string()).unwrap_err();
+    assert!(
+        matches!(&err, AppError::ProfileNotFound { .. }),
+        "got: {err:?}"
+    );
+    assert_eq!(err.to_string(), format!("profile not found: {missing}"));
+}
+
+#[test]
+fn resolve_rejects_an_ambiguous_name() {
+    // Two profiles share a name — the target cannot be resolved, and the
+    // error must be its own variant so the CLI can exit 2 (usage) instead of
+    // 1 (runtime).
+    let a = profile("twin");
+    let b = profile("twin");
+    let profiles = vec![a, b];
+    let err = resolve_target(&profiles, "twin").unwrap_err();
+    match &err {
+        AppError::AmbiguousProfileName { name, candidates } => {
+            assert_eq!(name.as_str(), "twin");
+            assert_eq!(candidates.as_str(), "twin, twin");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(err.to_string().contains("ambiguous"), "got: {err}");
 }
 
 #[test]

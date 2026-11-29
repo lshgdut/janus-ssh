@@ -14,6 +14,15 @@ pub enum AppError {
     #[error("profile name already in use: {name}")]
     DuplicateProfileName { name: String },
 
+    /// A profile name matched more than one profile — the CLI cannot tell
+    /// which one the user meant.
+    ///
+    /// Distinct from [`AppError::ProfileNotFound`] on purpose: "not found" is
+    /// a runtime error (exit code 1), "ambiguous" is a usage error (exit
+    /// code 2). The CLI branches on the variant, never on the message text.
+    #[error("profile name is ambiguous: {name} (matches: {candidates})")]
+    AmbiguousProfileName { name: String, candidates: String },
+
     #[error("local port {port} is used by another profile")]
     CrossProfileLocalPortConflict { port: u16, owner_profile_id: String },
 
@@ -102,6 +111,27 @@ impl AppError {
     /// Convert to a flat string for IPC transport.
     pub fn to_flat_string(&self) -> String {
         self.to_string()
+    }
+
+    /// The error's discriminator — the `AppError` variant name, e.g.
+    /// `"ProfileNotFound"`.
+    ///
+    /// This is what a `--json` consumer branches on (spec §6.6). It comes
+    /// straight off `AppError`'s own serde tag — `{"type": "<Variant>", …}` —
+    /// so there is no hand-maintained variant-name table to drift. (The IPC
+    /// layer's [`crate::ipc::WireError`] derives its `kind` the same way.)
+    ///
+    /// [`AppError::Remote`] is the one exception: its `kind` is the *peer's*
+    /// discriminator (already resolved by the IPC client), which is what the
+    /// caller wants to branch on.
+    pub fn kind(&self) -> String {
+        match self {
+            AppError::Remote { kind, .. } => kind.clone(),
+            other => serde_json::to_value(other)
+                .ok()
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "Unknown".to_string()),
+        }
     }
 }
 
