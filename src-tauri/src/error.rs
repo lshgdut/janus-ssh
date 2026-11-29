@@ -90,8 +90,12 @@ pub enum AppError {
     /// that promise cannot be kept the engine says so — a stop that reports
     /// success while the process is still running is a lie the CLI would
     /// pass on to a script.
-    #[error("the tunnel for profile {profile_id} did not stop within {timeout_ms}ms")]
-    TunnelStopTimeout { profile_id: String, timeout_ms: u64 },
+    ///
+    /// `profile_ids` names **every** tunnel that did not stop, separated
+    /// by commas: the user has to know which ones are still running
+    /// (spec §7.2).
+    #[error("these tunnels did not stop within {timeout_ms}ms: {profile_ids}")]
+    TunnelStopTimeout { profile_ids: String, timeout_ms: u64 },
 
     // Persistence
     #[error("I/O error at {path}: {reason}")]

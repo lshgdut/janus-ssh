@@ -10,12 +10,29 @@ use clap::{Parser, Subcommand};
     name = "janus-ssh",
     version,
     about = "SSH tunnel manager",
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    after_help = ENV_HELP
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
+
+/// The environment variables the CLI honours.
+///
+/// They are part of the interface: a script that runs janus-ssh against a
+/// scratch directory, or against a fake ssh, has to be able to find them.
+const ENV_HELP: &str = "\
+Environment:
+  JANUS_DATA_DIR        The data directory (profiles, settings, the PID
+                        registry). Default: the platform's app data
+                        directory.
+  JANUS_SSH_BIN         The ssh executable to run. Default: /usr/bin/ssh
+  JANUS_SSH_DAEMON_BIN  The daemon executable to start. Must be an
+                        absolute path to an existing file. Default: this
+                        binary.
+  RUST_LOG              The daemon's log level: error, warn, info, debug
+                        or trace. Default: info";
 
 #[derive(Subcommand, Debug)]
 pub enum Command {

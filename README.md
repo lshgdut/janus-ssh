@@ -110,6 +110,20 @@ JSON files live in `app_data_dir`:
 
 Files: `profiles.json`, `settings.json`, `managed_pids.json`, `backups/`.
 
+## Environment variables
+
+The CLI and the headless daemon read these:
+
+| Variable | What it does |
+|---|---|
+| `JANUS_DATA_DIR` | The data directory — profiles, settings, the PID registry. Default: the platform's app data directory (see above). |
+| `JANUS_SSH_BIN` | The ssh executable to run. Default: `/usr/bin/ssh`. Point it at another ssh (`/opt/homebrew/bin/ssh`) or at a wrapper. |
+| `JANUS_SSH_DAEMON_BIN` | The daemon executable to start. Must be an **absolute path to an existing file**. Default: this binary. |
+| `RUST_LOG` | The daemon's log level: `error`, `warn`, `info`, `debug`, `trace`. Default: `info`. |
+
+The daemon's log is `daemon.log` in the data directory. It is rotated at
+1 MiB, and only the last one (`daemon.log.1`) is kept.
+
 ## Status
 
 | Stage | Status |

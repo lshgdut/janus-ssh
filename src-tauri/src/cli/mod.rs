@@ -673,4 +673,27 @@ mod tests {
             Some("EngineNotListening")
         );
     }
+
+    #[test]
+    fn a_stop_that_could_not_be_carried_out_names_the_tunnels() {
+        // `tunnel stop-all` reports which tunnels refused to stop — the
+        // user has to know which ones are still running (spec §7.2). The
+        // operation failed, so the exit code is 1.
+        let err = AppError::Remote {
+            kind: "TunnelStopTimeout".into(),
+            message: "these tunnels did not stop within 8000ms: aaa, bbb".into(),
+            detail: Some(Box::new(AppError::TunnelStopTimeout {
+                profile_ids: "aaa, bbb".into(),
+                timeout_ms: 8000,
+            })),
+        };
+        let outcome = CliOutcome::error(&err);
+        assert_eq!(outcome.exit_code, 1);
+        assert!(
+            outcome.stderr.contains("aaa, bbb"),
+            "the tunnels are named: {}",
+            outcome.stderr
+        );
+        assert_eq!(outcome.kind.as_deref(), Some("TunnelStopTimeout"));
+    }
 }

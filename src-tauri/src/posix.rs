@@ -20,11 +20,22 @@ pub const SIGKILL: i32 = 9;
 ///
 /// `pid` must be a process id (or process group id) the caller is allowed
 /// to signal, and `signal` a real signal number.
+#[cfg(unix)]
 pub(crate) unsafe fn kill(pid: i32, signal: i32) -> i32 {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     kill(pid, signal)
+}
+
+/// No signals on this platform.
+///
+/// The stub keeps the call sites free of `cfg` — they simply do nothing.
+/// (`kill` is not in the Windows CRT: a call to it compiles and fails to
+/// **link**, which is why the real one is Unix-only.)
+#[cfg(not(unix))]
+pub(crate) unsafe fn kill(_pid: i32, _signal: i32) -> i32 {
+    -1
 }
 
 /// Is this process still alive?

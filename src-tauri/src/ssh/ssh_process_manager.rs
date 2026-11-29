@@ -219,13 +219,23 @@ impl SshProcessManaging for SshProcessManager {
 /// The polite way first: an ssh that is in the middle of a port forward
 /// gets the chance to close it. A process that does not go away within
 /// [`TERM_GRACE`] is killed.
+///
+/// **The process group is signalled as well**, exactly like the hard kill
+/// in `terminate_all_now`: the ssh child leads its own group, so the group
+/// signal takes the helpers it spawned (a `ProxyCommand`, say) with it.
+/// Signalling only the ssh process would leave those helpers behind — the
+/// graceful path has to mean the same thing as the hard one.
 async fn terminate_pid(
     live_pids: &Arc<tokio::sync::Mutex<std::collections::HashMap<Uuid, i32>>>,
     profile_id: Uuid,
     pid: i32,
 ) {
-    // SAFETY: the pid is one we spawned.
-    unsafe { posix::kill(pid, posix::SIGTERM) };
+    // SAFETY: the pid is one we spawned — and the leader of the group it
+    // leads.
+    unsafe {
+        posix::kill(-pid, posix::SIGTERM);
+        posix::kill(pid, posix::SIGTERM);
+    }
 
     let deadline = std::time::Instant::now() + TERM_GRACE;
     while std::time::Instant::now() < deadline {
@@ -237,8 +247,11 @@ async fn terminate_pid(
 
     // It did not go away — kill it.
     warn!(profile_id = %profile_id, pid, "the ssh process ignored SIGTERM — killing it");
-    // SAFETY: the pid is one we spawned.
-    unsafe { posix::kill(pid, posix::SIGKILL) };
+    // SAFETY: the pid is one we spawned — and the leader of its group.
+    unsafe {
+        posix::kill(-pid, posix::SIGKILL);
+        posix::kill(pid, posix::SIGKILL);
+    }
 }
 
 /// Has the process gone away?
