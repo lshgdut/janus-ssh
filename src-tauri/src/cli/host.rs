@@ -64,13 +64,17 @@ async fn test(alias: &str, json: bool) -> CliOutcome {
     // "mistake" is a different answer from "unreachable": without the
     // check a typo came back as "could not resolve hostname", which said
     // nothing about what was actually wrong.
-    match known_alias(&service, alias).await {
+    //
+    // The check follows `ssh`: a name is known when a `Host` block
+    // matches it — `Host prod*` matches `prod`, the way `ssh` reads it.
+    match service.known_alias(alias).await {
         Ok(true) => {}
         Ok(false) => {
             return CliOutcome::error(&AppError::SshHostUnknown {
                 alias: alias.to_string(),
             })
         }
+        // No config at all is its own answer — the error says so.
         Err(e) => return CliOutcome::error(&e),
     }
 
@@ -78,15 +82,6 @@ async fn test(alias: &str, json: bool) -> CliOutcome {
         Ok(result) => render_result(alias, &result, json),
         Err(e) => CliOutcome::error(&e),
     }
-}
-
-/// Is the alias one of the hosts the SSH config defines?
-///
-/// The config is read the same way `ssh` reads it — `Include` directives
-/// and all — so an alias that lives in `~/.ssh/config.d/` counts.
-async fn known_alias(service: &SshConfigService, alias: &str) -> Result<bool, AppError> {
-    let hosts = service.load_hosts().await?;
-    Ok(hosts.iter().any(|host| host.alias == alias))
 }
 
 /// Render a connection test result.

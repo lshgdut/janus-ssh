@@ -393,6 +393,11 @@ async fn set(assignments: Vec<String>) -> CliOutcome {
 /// The CLI says so instead of letting the user believe the path took
 /// effect. Adopting the path needs `SshConfigService::at(path)` and `~`
 /// expansion — a separate task.
+///
+/// `ssh.resolve_includes` is stored but nothing reads it either: the
+/// `Include` directives are always followed, the way `ssh` follows them.
+/// A stored `false` that changes nothing is a setting that lies, so it
+/// gets the same note.
 fn reply(status: &str, assignments: &[Assignment]) -> String {
     let mut out = status.to_string();
     if assignments
@@ -401,6 +406,14 @@ fn reply(status: &str, assignments: &[Assignment]) -> String {
     {
         out.push_str(
             "note: ssh.config_path is saved, but nothing reads it yet — the SSH config is still read from ~/.ssh/config\n",
+        );
+    }
+    if assignments
+        .iter()
+        .any(|assignment| matches!(assignment, Assignment::SshResolveIncludes(_)))
+    {
+        out.push_str(
+            "note: ssh.resolve_includes is saved, but nothing reads it yet — Include directives are always followed\n",
         );
     }
     out
@@ -528,5 +541,28 @@ mod tests {
         // Other assignments say nothing about it.
         let without_path = reply("settings updated\n", &[Assignment::GeneralTheme(Theme::Dark)]);
         assert_eq!(without_path, "settings updated\n");
+    }
+
+    #[test]
+    fn a_resolve_includes_is_announced_as_not_adopted_yet() {
+        // `Include` directives are always followed — a stored `false`
+        // that changes nothing is a setting that lies, so the CLI says
+        // so instead of letting the user believe it took effect.
+        let with_flag = reply(
+            "settings updated\n",
+            &[Assignment::SshResolveIncludes(false)],
+        );
+        assert!(
+            with_flag.contains("ssh.resolve_includes"),
+            "reply: {with_flag}"
+        );
+        assert!(
+            with_flag.contains("nothing reads it yet"),
+            "reply: {with_flag}"
+        );
+
+        // Other assignments say nothing about it.
+        let without_flag = reply("settings updated\n", &[Assignment::GeneralTheme(Theme::Dark)]);
+        assert_eq!(without_flag, "settings updated\n");
     }
 }
