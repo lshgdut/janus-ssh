@@ -20,7 +20,7 @@ pub mod resolve;
 pub mod settings;
 pub mod tunnel;
 
-use crate::domain::{ManagedPID, Profile};
+use crate::domain::{ManagedPID, Profile, Tunnel, TunnelState};
 use crate::error::AppError;
 use crate::ipc::method as methods;
 use crate::persistence::managed_pid_dao::ManagedPIDDAO;
@@ -360,6 +360,29 @@ pub fn profiles_table(profiles: &[Profile]) -> String {
 /// Shared helper: profiles as JSON.
 pub fn profiles_json(profiles: &[Profile]) -> String {
     output::json_line(&serde_json::to_value(profiles).unwrap_or(Value::Null))
+}
+
+/// Does this tunnel still have work in flight?
+///
+/// **One predicate for the whole CLI.** The `tunnel` commands use it to
+/// decide whether a profile is running — a second start would orphan the
+/// first ssh process — and the daemon's idle watchdog uses it to decide
+/// whether it still has something to supervise. The two have to agree: a
+/// predicate that called a `Stopping` tunnel "not running" would let the
+/// daemon walk away from a tunnel that is still winding down (and take the
+/// ssh process with it).
+///
+/// `Stopped` and `Error` do not count: the ssh process is gone, or never
+/// came up. `Stopping` does — the user asked for it to stop, but the
+/// process is still around, and starting it again would orphan it.
+pub fn tunnel_is_running(tunnel: &Tunnel) -> bool {
+    matches!(
+        tunnel.state,
+        TunnelState::Starting
+            | TunnelState::Running
+            | TunnelState::Reconnecting
+            | TunnelState::Stopping
+    )
 }
 
 /// Load the profiles — from the engine when one is running, from disk

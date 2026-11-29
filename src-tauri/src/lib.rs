@@ -7,6 +7,7 @@ pub mod error;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod ipc;
+pub mod logging;
 pub mod persistence;
 pub mod posix;
 pub mod schema_version;

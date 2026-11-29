@@ -1,9 +1,15 @@
 //! The `tunnel` and `daemon` subcommands without an engine.
 //!
-//! Every assertion here is **offline**: no daemon is started, no ssh
+//! Every assertion here is **offline**: no engine is started, no ssh
 //! process is spawned. That is the point — these are the paths a script
 //! hits when the app is not running, and the ones that must *not* leave a
 //! background process behind.
+//!
+//! The one command that does start something — `tunnel start` — starts a
+//! **stub** (`JANUS_SSH_DAEMON_BIN`): a script that writes a marker file
+//! and exits. The test binary must never be re-executed: in an
+//! integration test `current_exe()` is the test binary itself, and running
+//! it with `serve` would run the whole test suite again.
 //!
 //! `JANUS_DATA_DIR` is a **process-wide** environment variable, so the
 //! tests in this file cannot run in parallel. Every test takes the lock
@@ -292,10 +298,11 @@ fn a_live_ssh_process_blocks_a_second_start() {
 /// the exit — and a start must not be blocked by a pid that no longer
 /// exists.
 ///
-/// The liveness check itself is a unit test in `cli/tunnel.rs`. Walking the
-/// whole CLI through here would have to start a daemon (the test binary is
-/// not `janus-ssh`), which costs the five-second spawn timeout — so the
-/// end-to-end half of this is verified with the real binary instead.
+/// The liveness check itself is a unit test in `posix.rs`. Here the whole
+/// CLI walks through it: the command has to get **past** the "already
+/// running" guard and reach the engine. The engine is a stub — a script
+/// that writes a marker file and exits — so the test never re-executes
+/// the test binary and never starts a real daemon.
 #[cfg(unix)]
 #[test]
 fn a_dead_ssh_process_does_not_block_a_start() {
@@ -334,17 +341,46 @@ fn a_dead_ssh_process_does_not_block_a_start() {
     )
     .unwrap();
 
-    // The "already running" check must not fire: the recorded pid is gone.
-    // The start then goes on to look for an engine, which is where it
-    // stops in this environment.
+    // The stub the CLI starts instead of a real daemon: it says it was
+    // started and leaves.
+    let (stub, marker) = daemon_stub(dir.path());
+    std::env::set_var("JANUS_SSH_DAEMON_BIN", &stub);
+
     let start = run_argv(&["tunnel", "start", "demo"]);
-    assert_ne!(
+
+    // The positive result: the command got **past** the guard and reached
+    // the engine — it failed there, not at the "already running" check.
+    assert_eq!(
         start.kind.as_deref(),
-        Some("ProfileAlreadyRunning"),
-        "a dead pid must not block a start: stderr: {}",
+        Some("EngineSpawnFailed"),
+        "the start reached the engine: stderr: {}",
         start.stderr
     );
+    assert!(
+        marker.exists(),
+        "the stub daemon was started — the guard did not block the command"
+    );
 
+    std::env::remove_var("JANUS_SSH_DAEMON_BIN");
     std::env::remove_var("JANUS_DATA_DIR");
+}
+
+/// A stub daemon: it writes a marker file and exits.
+///
+/// It stands in for the real daemon so that a test can tell "the command
+/// reached the engine" from "the command was refused before that" —
+/// without starting anything that would outlive the test.
+#[cfg(unix)]
+fn daemon_stub(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let stub = dir.join("fake-daemon");
+    let marker = dir.join("daemon-was-started");
+    std::fs::write(
+        &stub,
+        format!("#!/bin/sh\necho invoked > \"{}\"\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (stub, marker)
 }
 

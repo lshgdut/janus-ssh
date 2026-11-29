@@ -59,6 +59,25 @@ pub fn process_is_alive(pid: i32) -> bool {
     }
 }
 
+/// Start a new session — detach from the controlling terminal.
+///
+/// This is what `setsid(2)` does: the calling process becomes the leader of
+/// a **new session**, with no controlling terminal and no parent process
+/// group. It is the difference between "a background process" and "a
+/// daemon".
+///
+/// # Safety
+///
+/// The caller must not be a process group leader already — `setsid` fails
+/// with `EPERM` in that case.
+#[cfg(unix)]
+pub(crate) unsafe fn setsid() -> i32 {
+    extern "C" {
+        fn setsid() -> i32;
+    }
+    setsid()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

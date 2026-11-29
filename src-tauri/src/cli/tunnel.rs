@@ -10,8 +10,8 @@ use crate::cli::command::TunnelCommand;
 use crate::cli::engine_link::{ensure_engine, EngineLink};
 use crate::cli::output::{json_line, render_table};
 use crate::cli::resolve::find_profile;
-use crate::cli::{block_on, decode, load_managed_pids, load_profiles, CliOutcome};
-use crate::domain::{ManagedPID, Profile, Tunnel, TunnelState};
+use crate::cli::{block_on, decode, load_managed_pids, load_profiles, tunnel_is_running, CliOutcome};
+use crate::domain::{ManagedPID, Profile, Tunnel};
 use crate::error::AppError;
 use crate::ipc::method as methods;
 use crate::posix::process_is_alive;
@@ -126,7 +126,7 @@ async fn stop(target: &str, json: bool) -> CliOutcome {
     };
     if !tunnels
         .iter()
-        .any(|t| t.profile_id == profile.id && is_running(t))
+        .any(|t| t.profile_id == profile.id && tunnel_is_running(t))
     {
         return not_running(profile, json);
     }
@@ -164,7 +164,7 @@ async fn stop_all(json: bool) -> CliOutcome {
     // How many tunnels are running — the JSON payload says how many were
     // stopped.
     let count = match list_tunnels(&mut link).await {
-        Ok(tunnels) => tunnels.iter().filter(|t| is_running(t)).count(),
+        Ok(tunnels) => tunnels.iter().filter(|t| tunnel_is_running(t)).count(),
         Err(e) => return CliOutcome::error(&e),
     };
 
@@ -258,7 +258,7 @@ async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
             let tunnels = list_tunnels(&mut link).await?;
             tunnels
                 .into_iter()
-                .find(|t| t.profile_id == *id && is_running(t))
+                .find(|t| t.profile_id == *id && tunnel_is_running(t))
                 .and_then(|t| t.pid)
         }
         None => {
@@ -270,21 +270,6 @@ async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
         }
     };
     Ok(pid.filter(|p| process_is_alive(*p)))
-}
-
-/// Does this tunnel still have a live ssh process?
-///
-/// `Stopped` and `Error` do not: the process is gone, or never came up.
-/// `Stopping` does — the user asked for it to stop, but the process is
-/// still around, and starting it again would orphan it.
-fn is_running(tunnel: &Tunnel) -> bool {
-    matches!(
-        tunnel.state,
-        TunnelState::Starting
-            | TunnelState::Running
-            | TunnelState::Reconnecting
-            | TunnelState::Stopping
-    )
 }
 
 /// The tunnels as a table.
@@ -332,6 +317,7 @@ fn render_managed_pids(entries: &[ManagedPID]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::TunnelState;
 
     #[test]
     fn a_tunnel_with_a_live_process_is_running() {
@@ -341,7 +327,7 @@ mod tests {
             TunnelState::Reconnecting,
             TunnelState::Stopping,
         ] {
-            assert!(is_running(&tunnel_in(state)), "{state:?} is running");
+            assert!(tunnel_is_running(&tunnel_in(state)), "{state:?} is running");
         }
     }
 
@@ -350,7 +336,7 @@ mod tests {
         // `Error` means the ssh process died — starting it again is safe,
         // and stopping it is a no-op.
         for state in [TunnelState::Stopped, TunnelState::Error] {
-            assert!(!is_running(&tunnel_in(state)), "{state:?} is not running");
+            assert!(!tunnel_is_running(&tunnel_in(state)), "{state:?} is not running");
         }
     }
 

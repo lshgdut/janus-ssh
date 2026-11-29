@@ -272,24 +272,38 @@ pub async fn ensure_engine() -> Result<EngineLink, AppError> {
 /// not a different one.
 #[cfg(unix)]
 async fn spawn_daemon() -> Result<EngineLink, AppError> {
-    let exe = std::env::current_exe().map_err(|e| AppError::EngineSpawnFailed {
-        reason: format!("cannot locate the executable: {e}"),
-    })?;
+    let exe = daemon_executable()?;
 
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("serve")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        // The daemon has no terminal — its output goes to the log file, so
+        // that a failure is visible instead of vanishing into /dev/null.
+        .stdout(log_output())
+        .stderr(log_output())
         // The daemon outlives this process — it must not be killed when
         // the `Child` handle is dropped.
         .kill_on_drop(false);
 
-    // Detach from the terminal's process group so the daemon survives the
-    // shell that started it. `tokio::process::Command` exposes
-    // `process_group` as an inherent method on Unix — no trait import
-    // needed.
-    cmd.process_group(0);
+    // Detach from the terminal: a **new session**, with no controlling
+    // terminal and no process group of its own to be signalled with.
+    //
+    // `setsid` has to run in the child — between `fork` and `exec` — which
+    // is what `pre_exec` is for. `process_group(0)` would only give the
+    // daemon a new *process group*: it would still sit in the terminal's
+    // session and keep the terminal as its controlling terminal.
+    //
+    // SAFETY: `setsid` is a single syscall that allocates nothing, so it
+    // is safe to call in the child between `fork` and `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            // SAFETY: `setsid` is async-signal-safe.
+            if crate::posix::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     let mut child = cmd.spawn().map_err(|e| AppError::EngineSpawnFailed {
         reason: e.to_string(),
@@ -324,6 +338,36 @@ async fn spawn_daemon() -> Result<EngineLink, AppError> {
             });
         }
         tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+/// The environment variable that overrides the daemon's executable.
+///
+/// The daemon is normally the same binary in `serve` mode. The override
+/// exists so that a test can point the CLI at a stub instead of
+/// re-executing the test binary itself.
+pub const DAEMON_BIN_ENV: &str = "JANUS_SSH_DAEMON_BIN";
+
+/// The executable the daemon is started from.
+#[cfg(unix)]
+fn daemon_executable() -> Result<std::path::PathBuf, AppError> {
+    match std::env::var(DAEMON_BIN_ENV) {
+        Ok(path) if !path.trim().is_empty() => Ok(std::path::PathBuf::from(path)),
+        _ => std::env::current_exe().map_err(|e| AppError::EngineSpawnFailed {
+            reason: format!("cannot locate the executable: {e}"),
+        }),
+    }
+}
+
+/// Where the daemon's stdout and stderr go: the log file.
+#[cfg(unix)]
+fn log_output() -> std::process::Stdio {
+    let path = app_paths::app_data_dir().join(crate::logging::DAEMON_LOG_FILE);
+    match crate::logging::open_log_file(&path) {
+        Ok(file) => std::process::Stdio::from(file),
+        // No log file — the daemon's raw output goes nowhere, but the
+        // `tracing` events it writes itself still do.
+        Err(_) => std::process::Stdio::null(),
     }
 }
 
