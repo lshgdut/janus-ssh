@@ -85,7 +85,7 @@ impl SshConfigService {
         };
 
         let mut collected = Collected::default();
-        collect_hosts(
+        collect_blocks(
             &content,
             &self.config_path,
             &self.home,
@@ -94,8 +94,14 @@ impl SshConfigService {
         )
         .await?;
         Ok(SshConfigContents {
-            hosts: collected.hosts,
-            patterns: collected.patterns,
+            hosts: build_hosts(&collected.blocks),
+            // The pattern list of every block — what says whether a name
+            // the user typed is one `ssh` would accept.
+            patterns: collected
+                .blocks
+                .iter()
+                .map(|block| block.patterns.clone())
+                .collect(),
             config_found: true,
         })
     }
@@ -216,20 +222,22 @@ fn pattern_matches(pattern: &str, lowered_name: &str) -> bool {
 /// What the parser accumulates while it walks the config files.
 #[derive(Default)]
 struct Collected {
-    /// The hosts, in the order the config names them.
-    hosts: Vec<SshHost>,
-    /// The pattern list of every `Host` block.
-    patterns: Vec<Vec<String>>,
+    /// The `Host` blocks, in the order the config lists them.
+    ///
+    /// The blocks are kept whole — every block that applies to a name
+    /// contributes its options to that name, so a block that names
+    /// nothing (`Host *`) still matters.
+    blocks: Vec<HostBlock>,
     /// The files that were read — the same file twice is read once.
     seen: Vec<PathBuf>,
 }
 
-/// Collect the hosts of one config file, following its `Include`s.
+/// Collect the blocks of one config file, following its `Include`s.
 ///
 /// `collected.seen` holds the files that were already read — the same
 /// file twice (a config that includes itself, or two includes of one
 /// file) is read once.
-async fn collect_hosts(
+async fn collect_blocks(
     content: &str,
     path: &Path,
     home: &Path,
@@ -244,15 +252,8 @@ async fn collect_hosts(
 
     for item in parse_ssh_config(content) {
         match item {
-            ConfigItem::Host {
-                aliases,
-                patterns,
-                options,
-            } => {
-                collected.patterns.push(patterns);
-                for alias in aliases {
-                    push_host(collected, build_host(&alias, &options));
-                }
+            ConfigItem::Host(block) => {
+                collected.blocks.push(block);
             }
             ConfigItem::Include(patterns) => {
                 if depth >= MAX_INCLUDE_DEPTH {
@@ -265,7 +266,7 @@ async fn collect_hosts(
                         if let Ok(text) = tokio::fs::read_to_string(&file).await {
                             // Boxed: the recursion would otherwise make
                             // the future infinitely sized.
-                            Box::pin(collect_hosts(
+                            Box::pin(collect_blocks(
                                 &text, &file, home, collected, depth + 1,
                             ))
                             .await?;
@@ -278,17 +279,117 @@ async fn collect_hosts(
     Ok(())
 }
 
+/// The hosts the config names.
+///
+/// A name is listed once, even when several blocks name it — `ssh` has
+/// one host there, and the GUI's picker would show it twice.
+///
+/// The options of a host are the options of *every* block that applies
+/// to it, merged keyword by keyword.
+fn build_hosts(blocks: &[HostBlock]) -> Vec<SshHost> {
+    let mut hosts = Vec::new();
+    for block in blocks {
+        for alias in &block.aliases {
+            push_host(&mut hosts, blocks, alias);
+        }
+    }
+    hosts
+}
+
 /// Add a host — the first definition of an alias wins.
 ///
 /// A config can name the same alias twice: two included files that both
 /// define it, say. `ssh` takes the first value it finds for a keyword,
 /// so the alias is defined once — listing it twice would show it twice
 /// in the GUI's picker.
-fn push_host(collected: &mut Collected, host: SshHost) {
-    if collected.hosts.iter().any(|known| known.alias == host.alias) {
+///
+/// The name is compared case-insensitively: `ssh` matches host names
+/// that way, so `Host Prod` and `Host prod` are one host.
+fn push_host(hosts: &mut Vec<SshHost>, blocks: &[HostBlock], alias: &str) {
+    if hosts
+        .iter()
+        .any(|known| known.alias.eq_ignore_ascii_case(alias))
+    {
         return;
     }
-    collected.hosts.push(host);
+    hosts.push(build_host(alias, &merged_options(blocks, alias)));
+}
+
+/// The options that apply to one name.
+///
+/// `ssh` reads a config in order and keeps the **first** value it finds
+/// for a keyword, so the options of every block that matches the name
+/// are merged keyword by keyword — the earlier block wins.
+///
+/// `IdentityFile` is the exception: `ssh` accumulates it, so every
+/// value is kept.
+#[derive(Default)]
+struct MergedOptions {
+    /// The first value of each keyword.
+    values: HashMap<String, String>,
+    /// Every `IdentityFile` value, in the order the config lists them.
+    identity_files: Vec<String>,
+}
+
+impl MergedOptions {
+    /// Add one keyword-value pair.
+    ///
+    /// The first value of a keyword wins; `IdentityFile` accumulates.
+    fn add(&mut self, key: &str, value: &str) {
+        if key == "identityfile" {
+            self.identity_files.push(value.to_string());
+            return;
+        }
+        self.values
+            .entry(key.to_string())
+            .or_insert_with(|| value.to_string());
+    }
+
+    /// The value of a keyword — the first one that was set.
+    fn value(&self, key: &str) -> Option<String> {
+        self.values.get(key).cloned()
+    }
+}
+
+/// The options that apply to `name`.
+///
+/// Every block whose pattern list matches the name contributes, in the
+/// order the config lists the blocks — `ssh` keeps the first value it
+/// finds for a keyword.
+fn merged_options(blocks: &[HostBlock], name: &str) -> MergedOptions {
+    let mut merged = MergedOptions::default();
+    for block in blocks {
+        if !block_applies_to(block, name) {
+            continue;
+        }
+        for (key, value) in &block.options {
+            merged.add(key, value);
+        }
+    }
+    merged
+}
+
+/// Does a `Host` block apply to this name?
+///
+/// The block applies when one of its patterns matches the name and none
+/// of its negated patterns does: `Host prod !dev` is about `prod` and
+/// not about `dev`.
+///
+/// The name is matched case-insensitively — `ssh` matches host names
+/// that way, so `Host Prod` applies to `prod`.
+fn block_applies_to(block: &HostBlock, name: &str) -> bool {
+    let name = name.to_lowercase();
+    let mut applies = false;
+    for pattern in &block.patterns {
+        if let Some(excluded) = pattern.strip_prefix('!') {
+            if matches_pattern(&excluded.to_lowercase(), &name) {
+                return false;
+            }
+        } else if matches_pattern(&pattern.to_lowercase(), &name) {
+            applies = true;
+        }
+    }
+    applies
 }
 
 /// One thing a config file says.
@@ -298,20 +399,30 @@ enum ConfigItem {
     ///
     /// The block keeps the place it stands in the file: `ssh` reads a
     /// config in order, and the first definition of an alias wins.
-    Host {
-        /// The aliases the block names — one per literal name.
-        aliases: Vec<String>,
-        /// The patterns of the block — `Host prod*` is `["prod*"]`.
-        ///
-        /// A pattern is not an alias (`Host *` names every host, it does
-        /// not name one), but it is what says whether a name the user
-        /// typed is one `ssh` would accept.
-        patterns: Vec<String>,
-        /// The options the block sets, keyed by the lowercased keyword.
-        options: HashMap<String, String>,
-    },
+    Host(HostBlock),
     /// An `Include` directive — the patterns it names.
     Include(Vec<String>),
+}
+
+/// One `Host` block of the config.
+///
+/// The block keeps its pattern list even when it names nothing:
+/// `Host *` sets options for every host, and those options belong to
+/// the hosts the config names elsewhere.
+struct HostBlock {
+    /// The aliases the block names — one per literal name.
+    ///
+    /// A pattern is not an alias (`Host *` names every host, it does not
+    /// name one), but it is what says whether a name the user typed is
+    /// one `ssh` would accept.
+    aliases: Vec<String>,
+    /// The block's pattern list — `Host prod*` is `["prod*"]`.
+    patterns: Vec<String>,
+    /// The options the block sets, in the order the file lists them.
+    ///
+    /// A list, not a map: a keyword may be set twice in one block, and
+    /// `ssh` keeps the **first** value it sees.
+    options: Vec<(String, String)>,
 }
 
 /// Minimal SSH config parser — extracts `Host` blocks and `Include`
@@ -322,6 +433,12 @@ enum ConfigItem {
 /// config that spells it the other way used to lose its host and its
 /// user.
 ///
+/// The options of a block are kept even when the block names no host:
+/// `Host *` sets options for every host. This parser used to drop them
+/// — an SSH config is a flat list of "first match wins" keywords, and
+/// this was not that — and the blocks are merged that way now, keyword
+/// by keyword (see [`merged_options`]).
+///
 /// A `Match` block ends the current `Host` block. Its options belong to
 /// a condition this parser does not evaluate, and letting them fall into
 /// the `Host` block above would report a host and a user the config
@@ -330,7 +447,7 @@ fn parse_ssh_config(content: &str) -> Vec<ConfigItem> {
     let mut items = Vec::new();
     let mut aliases: Vec<String> = Vec::new();
     let mut patterns: Vec<String> = Vec::new();
-    let mut options: HashMap<String, String> = HashMap::new();
+    let mut options: Vec<(String, String)> = Vec::new();
     // Where the current block goes in `items`. The block is only complete
     // when the next `Host` (or the end of the file) comes, but it has to
     // keep the place it stands in: `ssh` reads a config in order, and an
@@ -363,6 +480,11 @@ fn parse_ssh_config(content: &str) -> Vec<ConfigItem> {
                 if alias.contains('*') || alias.contains('?') {
                     continue;
                 }
+                // A negated pattern excludes a name, it does not name
+                // one either: `Host prod !dev` is about `prod`.
+                if alias.starts_with('!') {
+                    continue;
+                }
                 aliases.push(alias.to_string());
             }
             patterns = written;
@@ -384,9 +506,16 @@ fn parse_ssh_config(content: &str) -> Vec<ConfigItem> {
             items.push(ConfigItem::Include(
                 value.split_whitespace().map(str::to_string).collect(),
             ));
-        } else if !aliases.is_empty() {
+        } else if !patterns.is_empty() {
+            // A block is open — its options are recorded.
+            //
+            // The block counts even when it names nothing: `Host *` sets
+            // options for every host, and `ssh` applies them. Dropping
+            // them (because the block has no literal alias) is what made
+            // `Host *` + `User`/`IdentityFile` invisible.
+            //
             // The keywords are case-insensitive.
-            options.insert(key.to_ascii_lowercase(), value.to_string());
+            options.push((key.to_ascii_lowercase(), value.to_string()));
         }
     }
 
@@ -408,7 +537,7 @@ fn flush_block(
     items: &mut Vec<ConfigItem>,
     aliases: &mut Vec<String>,
     patterns: &mut Vec<String>,
-    options: &mut HashMap<String, String>,
+    options: &mut Vec<(String, String)>,
     at: usize,
 ) {
     let aliases = std::mem::take(aliases);
@@ -420,11 +549,11 @@ fn flush_block(
     }
     items.insert(
         at,
-        ConfigItem::Host {
+        ConfigItem::Host(HostBlock {
             aliases,
             patterns,
             options,
-        },
+        }),
     );
 }
 
@@ -527,24 +656,23 @@ fn matches_at(pattern: &[char], pi: usize, name: &[char], ni: usize) -> bool {
     }
 }
 
-/// Build a host from the options of its block.
+/// Build a host from the options that apply to it.
 ///
-/// The options are keyed by the lowercased keyword — the keywords of an
-/// SSH config are case-insensitive.
-fn build_host(alias: &str, options: &HashMap<String, String>) -> SshHost {
+/// The options are the merged ones — every block that applies to the
+/// name, keyword by keyword, first value first. The keywords are
+/// lowercased: the keywords of an SSH config are case-insensitive.
+fn build_host(alias: &str, options: &MergedOptions) -> SshHost {
     SshHost {
         alias: alias.to_string(),
-        user: options.get("user").cloned(),
-        hostname: options.get("hostname").cloned(),
-        port: options.get("port").and_then(|p| p.parse().ok()),
-        identity_files: options
-            .get("identityfile")
-            .cloned()
-            .map(|s| vec![s])
-            .unwrap_or_default(),
-        proxy_jump: options.get("proxyjump").cloned(),
-        forward_agent: options.get("forwardagent").map(|v| v.eq_ignore_ascii_case("yes")),
-        server_alive_interval: options.get("serveraliveinterval").and_then(|v| v.parse().ok()),
+        user: options.value("user"),
+        hostname: options.value("hostname"),
+        port: options.value("port").and_then(|p| p.parse().ok()),
+        identity_files: options.identity_files.clone(),
+        proxy_jump: options.value("proxyjump"),
+        forward_agent: options.value("forwardagent").map(|v| v.eq_ignore_ascii_case("yes")),
+        server_alive_interval: options
+            .value("serveraliveinterval")
+            .and_then(|v| v.parse().ok()),
     }
 }
 
@@ -557,26 +685,29 @@ mod tests {
         items
             .into_iter()
             .flat_map(|item| match item {
-                ConfigItem::Host { aliases, .. } => aliases,
+                ConfigItem::Host(block) => block.aliases,
                 ConfigItem::Include(_) => Vec::new(),
             })
             .collect()
     }
 
-    /// The hosts a config file names.
-    fn hosts(items: Vec<ConfigItem>) -> Vec<SshHost> {
+    /// The blocks a config file holds.
+    fn blocks(items: Vec<ConfigItem>) -> Vec<HostBlock> {
         items
             .into_iter()
-            .flat_map(|item| match item {
-                ConfigItem::Host {
-                    aliases, options, ..
-                } => aliases
-                    .into_iter()
-                    .map(|alias| build_host(&alias, &options))
-                    .collect::<Vec<_>>(),
-                ConfigItem::Include(_) => Vec::new(),
+            .filter_map(|item| match item {
+                ConfigItem::Host(block) => Some(block),
+                ConfigItem::Include(_) => None,
             })
             .collect()
+    }
+
+    /// The hosts a config file names.
+    ///
+    /// Built the way the service builds them — the options of every
+    /// block that applies to a name, merged.
+    fn hosts_of(items: Vec<ConfigItem>) -> Vec<SshHost> {
+        build_hosts(&blocks(items))
     }
 
     /// The pattern lists a config file holds.
@@ -584,7 +715,7 @@ mod tests {
         items
             .into_iter()
             .filter_map(|item| match item {
-                ConfigItem::Host { patterns, .. } => Some(patterns),
+                ConfigItem::Host(block) => Some(block.patterns),
                 ConfigItem::Include(_) => None,
             })
             .collect()
@@ -616,7 +747,7 @@ mod tests {
         assert_eq!(aliases(items), vec!["prod"]);
 
         let items = parse_ssh_config("Host prod\n  HostName p.example.com # where it lives\n");
-        let hosts = hosts(items);
+        let hosts = hosts_of(items);
         assert_eq!(hosts[0].hostname.as_deref(), Some("p.example.com"));
     }
 
@@ -628,7 +759,7 @@ mod tests {
         let items = parse_ssh_config(
             "Host prod\n  Hostname p.example.com\n  USER gopher\n  Port 2222\n",
         );
-        let hosts = hosts(items);
+        let hosts = hosts_of(items);
         assert_eq!(hosts[0].hostname.as_deref(), Some("p.example.com"));
         assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
         assert_eq!(hosts[0].port, Some(2222));
@@ -644,7 +775,7 @@ mod tests {
             "Host prod\n  HostName p.example.com\n  User gopher\n\
              Match host foo\n  User nobody\n  HostName wrong.example.com\n",
         );
-        let hosts = hosts(items);
+        let hosts = hosts_of(items);
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].hostname.as_deref(), Some("p.example.com"));
         assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
@@ -657,7 +788,7 @@ mod tests {
             .into_iter()
             .filter_map(|item| match item {
                 ConfigItem::Include(patterns) => Some(patterns),
-                ConfigItem::Host { .. } => None,
+                ConfigItem::Host(_) => None,
             })
             .flatten()
             .collect();
@@ -700,17 +831,17 @@ mod tests {
     }
 
     /// The hosts of a config, read the way the service reads it.
-    async fn collect(content: &str, path: &Path, home: &Path) -> Collected {
+    async fn collect(content: &str, path: &Path, home: &Path) -> Vec<SshHost> {
         let mut collected = Collected::default();
-        collect_hosts(content, path, home, &mut collected, 0)
+        collect_blocks(content, path, home, &mut collected, 0)
             .await
             .unwrap();
-        collected
+        build_hosts(&collected.blocks)
     }
 
-    /// The aliases a collected config holds.
-    fn collected_aliases(collected: &Collected) -> Vec<String> {
-        collected.hosts.iter().map(|h| h.alias.clone()).collect()
+    /// The aliases a list of hosts holds.
+    fn aliases_of(hosts: &[SshHost]) -> Vec<String> {
+        hosts.iter().map(|h| h.alias.clone()).collect()
     }
 
     #[tokio::test]
@@ -726,9 +857,9 @@ mod tests {
         std::fs::write(config_dir.join("prod"), "Host prod\n  HostName p.example.com\n").unwrap();
 
         let content = std::fs::read_to_string(&config).unwrap();
-        let collected = collect(&content, &config, home).await;
+        let hosts = collect(&content, &config, home).await;
 
-        assert_eq!(collected_aliases(&collected), vec!["prod"]);
+        assert_eq!(aliases_of(&hosts), vec!["prod"]);
     }
 
     #[tokio::test]
@@ -745,11 +876,11 @@ mod tests {
         std::fs::write(config_dir.join("two"), "Host web\n  HostName w.example.com\n").unwrap();
 
         let content = std::fs::read_to_string(&config).unwrap();
-        let collected = collect(&content, &config, home).await;
+        let hosts = collect(&content, &config, home).await;
 
-        assert_eq!(collected_aliases(&collected), vec!["prod", "web"]);
+        assert_eq!(aliases_of(&hosts), vec!["prod", "web"]);
         assert_eq!(
-            collected.hosts[0].hostname.as_deref(),
+            hosts[0].hostname.as_deref(),
             Some("p.example.com")
         );
     }
@@ -769,9 +900,9 @@ mod tests {
         std::fs::write(config_dir.join("one"), "Host prod\n").unwrap();
 
         let content = std::fs::read_to_string(&config).unwrap();
-        let collected = collect(&content, &config, home).await;
+        let hosts = collect(&content, &config, home).await;
 
-        assert_eq!(collected_aliases(&collected), vec!["prod"]);
+        assert_eq!(aliases_of(&hosts), vec!["prod"]);
     }
 
     #[tokio::test]
@@ -788,11 +919,11 @@ mod tests {
         std::fs::write(&b, "Include ~/.ssh/a\nHost web\n").unwrap();
 
         let content = std::fs::read_to_string(&a).unwrap();
-        let collected = collect(&content, &a, home).await;
+        let hosts = collect(&content, &a, home).await;
 
         // The `Include` stands before `Host prod` in the file, and `ssh`
         // reads a config in order — so b's host comes first.
-        assert_eq!(collected_aliases(&collected), vec!["web", "prod"]);
+        assert_eq!(aliases_of(&hosts), vec!["web", "prod"]);
     }
 
     #[tokio::test]
@@ -805,9 +936,9 @@ mod tests {
         std::fs::write(&config, "Include ~/.ssh/nowhere\nHost prod\n").unwrap();
 
         let content = std::fs::read_to_string(&config).unwrap();
-        let collected = collect(&content, &config, home).await;
+        let hosts = collect(&content, &config, home).await;
 
-        assert_eq!(collected_aliases(&collected), vec!["prod"]);
+        assert_eq!(aliases_of(&hosts), vec!["prod"]);
     }
 
     #[tokio::test]
@@ -828,9 +959,9 @@ mod tests {
         .unwrap();
 
         let content = std::fs::read_to_string(&config).unwrap();
-        let collected = collect(&content, &config, home).await;
+        let hosts = collect(&content, &config, home).await;
 
-        assert_eq!(collected_aliases(&collected), vec!["prod"]);
+        assert_eq!(aliases_of(&hosts), vec!["prod"]);
     }
 
     #[tokio::test]
@@ -851,9 +982,9 @@ mod tests {
 
         let first = home.join(".ssh/f0");
         let content = std::fs::read_to_string(&first).unwrap();
-        let collected = collect(&content, &first, home).await;
+        let hosts = collect(&content, &first, home).await;
 
-        let aliases = collected_aliases(&collected);
+        let aliases = aliases_of(&hosts);
         assert!(!aliases.is_empty());
         assert!(
             aliases.len() <= MAX_INCLUDE_DEPTH + 1,
@@ -881,12 +1012,12 @@ mod tests {
         std::fs::write(config_dir.join("two"), "Host prod\n  HostName other.example.com\n").unwrap();
 
         let content = std::fs::read_to_string(&config).unwrap();
-        let collected = collect(&content, &config, home).await;
+        let hosts = collect(&content, &config, home).await;
 
-        assert_eq!(collected_aliases(&collected), vec!["prod"]);
+        assert_eq!(aliases_of(&hosts), vec!["prod"]);
         // The first definition wins — the one the file order names first.
         assert_eq!(
-            collected.hosts[0].hostname.as_deref(),
+            hosts[0].hostname.as_deref(),
             Some("p.example.com")
         );
     }
@@ -961,5 +1092,127 @@ mod tests {
 
         let service = SshConfigService::in_home(home.to_path_buf());
         assert!(!service.known_alias("prod").await.unwrap());
+    }
+
+    #[test]
+    fn the_blocks_of_one_alias_are_merged() {
+        // `ssh` takes the first value it finds for a keyword, but it
+        // takes it from *every* block that matches: a second `Host prod`
+        // block still contributes the keywords the first one did not
+        // set. Keeping only the first block reported a `User` with no
+        // `HostName` — `ssh` would have had both.
+        let items = parse_ssh_config(
+            "Host prod\n  User gopher\nHost prod\n  HostName p.example.com\n",
+        );
+        let hosts = hosts_of(items);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
+        assert_eq!(hosts[0].hostname.as_deref(), Some("p.example.com"));
+    }
+
+    #[test]
+    fn the_first_value_of_a_keyword_wins() {
+        // A block that sets `Port` twice keeps the first value — that
+        // is what `ssh` does.
+        let items = parse_ssh_config("Host prod\n  Port 2222\n  Port 3333\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].port, Some(2222));
+    }
+
+    #[test]
+    fn a_keyword_spelled_two_ways_is_one_keyword() {
+        // `HostName` and `hostname` are the same keyword, so the second
+        // one does not overwrite the first — the keywords are
+        // case-insensitive, and the value that wins is the first one.
+        let items = parse_ssh_config(
+            "Host prod\n  HostName p.example.com\n  hostname other.example.com\n",
+        );
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].hostname.as_deref(), Some("p.example.com"));
+    }
+
+    #[test]
+    fn identity_files_accumulate() {
+        // `IdentityFile` is the keyword `ssh` accumulates: every value is
+        // kept, not just the first one.
+        let items = parse_ssh_config(
+            "Host prod\n  IdentityFile ~/.ssh/id_ed25519\n  IdentityFile ~/.ssh/id_rsa\n",
+        );
+        let hosts = hosts_of(items);
+        assert_eq!(
+            hosts[0].identity_files,
+            vec![
+                "~/.ssh/id_ed25519".to_string(),
+                "~/.ssh/id_rsa".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn the_options_of_the_fallback_block_apply_to_every_host() {
+        // `Host *` sets options for every host — that is what it is
+        // for. Dropping them (because the block names no host) hid the
+        // `User` and the `IdentityFile` of the very common
+        // `Host *` + `User` shape.
+        let items = parse_ssh_config(
+            "Host *\n  User gopher\n  IdentityFile ~/.ssh/id_ed25519\n\
+             Host prod\n  HostName p.example.com\n",
+        );
+        let hosts = hosts_of(items);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "prod");
+        assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
+        assert_eq!(hosts[0].hostname.as_deref(), Some("p.example.com"));
+        assert_eq!(
+            hosts[0].identity_files,
+            vec!["~/.ssh/id_ed25519".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_fallback_block_names_no_host() {
+        // `Host *` matches every host — it does not name one, so it does
+        // not show up in the list.
+        let items = parse_ssh_config("Host *\n  User gopher\n");
+        assert!(hosts_of(items).is_empty());
+    }
+
+    #[test]
+    fn the_earlier_block_wins_the_keyword() {
+        // `ssh` keeps the first value it finds for a keyword, so a
+        // `Host *` block at the top of the file beats the specific
+        // block below it. That is why `Host *` belongs at the end of a
+        // config — and the rule is the rule either way round.
+        let items = parse_ssh_config("Host *\n  User gopher\nHost prod\n  User root\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
+
+        let items = parse_ssh_config("Host prod\n  User root\nHost *\n  User gopher\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].user.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn an_alias_named_in_two_cases_is_one_host() {
+        // `ssh` matches host names case-insensitively: `Host Prod` and
+        // `Host prod` are one host, so the list shows it once — and
+        // both blocks still contribute their options to it.
+        let items = parse_ssh_config(
+            "Host Prod\n  HostName p.example.com\nHost prod\n  User gopher\n",
+        );
+        let hosts = hosts_of(items);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].hostname.as_deref(), Some("p.example.com"));
+        assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
+    }
+
+    #[test]
+    fn a_negated_pattern_excludes_the_name() {
+        // `Host prod !dev` is about `prod` and not about `dev`.
+        let items = parse_ssh_config("Host prod !dev\n  User gopher\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "prod");
+        assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
     }
 }

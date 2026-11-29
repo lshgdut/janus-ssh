@@ -25,6 +25,15 @@ pub fn run(cmd: HostCommand) -> CliOutcome {
 }
 
 /// `host list` — the hosts in `~/.ssh/config`.
+///
+/// **Deliberate:** a machine with no SSH config gets an *empty list* and
+/// exit code 0 — not an error. `host test` answers a different question
+/// ("is this name in the config?"), so there, "no config" is its own
+/// error ([`AppError::SshConfigMissing`], exit code 1): there is nothing
+/// to compare the name against, so the answer cannot be "you mistyped
+/// it". The two commands therefore answer "no config" differently on
+/// purpose. Both answers are pinned by tests
+/// (`tests/cli_host_config.rs`).
 async fn list(json: bool) -> CliOutcome {
     let service = SshConfigService::new();
     let hosts = match service.load_hosts().await {
@@ -56,6 +65,13 @@ async fn list(json: bool) -> CliOutcome {
 }
 
 /// `host test <alias>` — can the host be reached?
+///
+/// **Deliberate:** a machine with no SSH config gets
+/// [`AppError::SshConfigMissing`] and exit code 1 — not an empty
+/// success, and not "unknown alias". There is nothing to compare the
+/// name against, so the answer cannot be "you mistyped it". This is the
+/// other half of the deliberate difference from `host list`, which
+/// treats "no config" as "no hosts" (exit code 0).
 async fn test(alias: &str, json: bool) -> CliOutcome {
     let service = SshConfigService::new();
 
