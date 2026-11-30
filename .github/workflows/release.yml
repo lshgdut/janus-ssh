@@ -34,7 +34,7 @@ jobs:
           fi
           echo "✓ the tag and the sources both say $TAG_VERSION"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
