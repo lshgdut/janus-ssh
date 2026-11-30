@@ -9,12 +9,13 @@ A menu bar SSH tunnel manager built with **Tauri 2** (Rust + React).
 Janus SSH lets you manage **SSH port-forward profiles** — each profile maps to one SSH process that forwards N local ports to remote endpoints. Key features:
 
 - **Profile-centric UI** — one profile = one SSH process = N port forwards
+- **CLI** — `janus-ssh profile|tunnel|settings|host|daemon …` for scripting
 - **Visual `~/.ssh/config` editor** — discover hosts (with `Include` recursion), test connection per host
 - **Auto-reconnect** — exponential backoff (1s → 30s) on SSH exit
-- **Orphan sweep** — App restart SIGKILLs stale SSH processes from previous session
+- **Stale-PID cleanup** — the app drops the registry entries of processes that are gone when it starts (it does *not* kill orphaned ssh processes — see `docs/known-issues.md`)
 - **Theme** — system / light / dark via Tauri's window theming
 - **Cross-platform** — macOS, Windows, Linux (single binary)
-- **Atomic JSON persistence** — backward-compatible with the legacy Swift app
+- **Atomic JSON persistence** — the same directory and file names as the legacy Swift app, but **not** the same file format (see [Migration from the Swift app](#migration-from-the-swift-app))
 
 ## Tech stack
 
@@ -46,14 +47,23 @@ src-tauri/src/                  Rust backend
 │   ├── profile_service.rs
 │   ├── tunnel_service.rs       # lifecycle + state machine
 │   ├── reconnect_service.rs    # backoff scheduling
-│   ├── managed_pid_service.rs  # orphan process sweep
+│   ├── managed_pid_service.rs  # stale-PID cleanup
 │   ├── ssh_config_service.rs   # ~/.ssh/config parsing + tests
 │   └── settings_service.rs
 ├── commands/                   # Tauri IPC handlers
+│   ├── api.rs                  # the command bodies (transport-agnostic)
 │   ├── profile.rs
 │   ├── tunnel.rs
 │   ├── ssh_config.rs
 │   └── settings.rs
+├── cli/                        # the command-line interface
+│   ├── command.rs              # the clap command tree
+│   ├── profile.rs  tunnel.rs  settings.rs  host.rs
+│   ├── daemon.rs               # the headless engine
+│   └── engine_link.rs          # finding / starting the engine
+├── ipc/                        # the local engine IPC (Unix socket + token)
+│   ├── client.rs  server.rs  endpoint.rs  lock.rs
+├── engine.rs                   # where the engine is assembled
 └── ssh/                        # SSH subprocess layer
     ├── ssh_command_builder.rs
     └── ssh_process_manager.rs
@@ -70,6 +80,71 @@ src/                            React frontend
 └── i18n/                       # i18next catalogs (en, zh)
 ```
 
+## CLI
+
+The same binary doubles as a command-line interface. `janus-ssh` with no
+arguments starts the menu bar app; with a subcommand it is a remote
+control for the engine.
+
+| Command | What it does |
+|---|---|
+| `janus-ssh profile list` | every profile |
+| `janus-ssh profile show <name\|id>` | one profile in detail |
+| `janus-ssh profile add --name <name> --host <alias> [--forward <spec>]` | create a profile |
+| `janus-ssh profile edit <name\|id> --set <key>=<value>` | change a profile |
+| `janus-ssh profile duplicate <name\|id>` | copy a profile |
+| `janus-ssh profile rm <name\|id> [--yes]` | delete a profile |
+| `janus-ssh tunnel start <name\|id>` | start a tunnel |
+| `janus-ssh tunnel stop <name\|id>` | stop a tunnel |
+| `janus-ssh tunnel stop-all` | stop every tunnel |
+| `janus-ssh tunnel status` | what is running |
+| `janus-ssh settings show` | the current settings |
+| `janus-ssh settings set <key>=<value>` | change a setting |
+| `janus-ssh host list` | the hosts in `~/.ssh/config` |
+| `janus-ssh host test <alias>` | test the connection to a host |
+| `janus-ssh daemon status` | is an engine running? |
+| `janus-ssh daemon stop` | stop the headless daemon |
+
+A `--forward` spec is `local_port:remote_port`,
+`local_port:remote_host:remote_port` or
+`local_host:local_port:remote_host:remote_port`; it can be given more than
+once. `profile edit` and `profile add` take `--set <key>=<value>` for the
+scalar fields (`name`, `ssh_host_alias`, `behavior.enabled`,
+`behavior.auto_reconnect`, `behavior.auto_start`), and `profile edit` also
+takes `--add-forward` / `--remove-forward`.
+
+```bash
+janus-ssh profile add --name prod --host bastion \
+    --forward 8080:db.internal:5432        # create a profile
+janus-ssh profile edit prod --set behavior.auto_reconnect=false
+janus-ssh tunnel start prod                # start a tunnel
+janus-ssh tunnel status                    # what is running
+janus-ssh tunnel stop prod                 # stop a tunnel
+janus-ssh settings set general.theme=Dark
+janus-ssh daemon status                    # is an engine running?
+```
+
+- With the app open, the CLI talks to it over a local socket — one engine
+  owns the tunnels, so the GUI and the CLI always agree.
+- With the app closed, the tunnel commands start a headless daemon on
+  demand and shut it down when it goes idle; the configuration commands
+  work on the files directly.
+- `--json` on any read command prints machine-readable output.
+- Exit codes: `0` success, `1` runtime error, `2` usage error.
+
+On macOS the binary lives inside the app bundle, and Tauri renames it to
+the product name — so the name in `Contents/MacOS/` is not `janus-ssh`.
+That is why the symlink below reads the real name out of the directory
+instead of guessing it:
+
+```bash
+ln -s "/Applications/Janus SSH.app/Contents/MacOS/$(ls "/Applications/Janus SSH.app/Contents/MacOS/" | head -1)" \
+      /usr/local/bin/janus-ssh
+```
+
+The CLI's limits — the ones that are still true today — are listed in
+[`docs/known-issues.md`](docs/known-issues.md).
+
 ## Development
 
 ```bash
@@ -83,11 +158,22 @@ pnpm tauri:dev
 pnpm tauri:build
 
 # Run Rust tests
-cd src-tauri && cargo test
+cd src-tauri && cargo test --no-default-features
 
-# Run frontend tests (when added)
-pnpm test
+# Run frontend tests
+pnpm test:run
 ```
+
+> **Rust tests:** the crate has a `gui` feature that pulls in the whole Tauri
+> dependency tree (which needs `libwebkit2gtk-4.1-dev` on Linux). Run the
+> headless test suite with
+> `cd src-tauri && cargo test --no-default-features` — that is what CI does.
+> A plain `cargo build` also needs `dist/` to exist (run `pnpm build` first),
+> because `tauri::generate_context!` embeds the frontend assets.
+
+> **App icons:** the seven files in `src-tauri/icons/` are placeholder
+> artwork generated by `pnpm tauri icon`. They build and bundle fine —
+> replace them with the real icons before a release.
 
 ### Prerequisites
 
@@ -122,7 +208,8 @@ The CLI and the headless daemon read these:
 | `RUST_LOG` | The daemon's log level: `error`, `warn`, `info`, `debug`, `trace`. Default: `info`. |
 
 The daemon's log is `daemon.log` in the data directory. It is rotated at
-1 MiB, and only the last one (`daemon.log.1`) is kept.
+1 MiB, and only the last one (`daemon.log.1`) is kept. The GUI's own log
+is `gui.log` in the same directory.
 
 ## Status
 
@@ -135,19 +222,28 @@ The daemon's log is `daemon.log` in the data directory. It is rotated at
 | T5: React UI shell + theme + i18n | ✅ (basic) |
 | T6: Profile list + editor | ✅ (list) / ⏳ (editor form) |
 | T7: Hosts + settings + tunnel log views | ⏳ |
+| CLI: profiles, tunnels, settings, hosts, daemon | ✅ |
 | Menu bar popover (tray-icon) | ⏳ |
 | Auto-launch (tauri-plugin-autostart) | ⏳ |
 | Notifications (tauri-plugin-notification) | ⏳ |
+| App icons (real artwork) | ⏳ (placeholders) |
 | DMG / Homebrew Cask / Linux packaging | ⏳ |
 
-## Migration from Swift app
+## Migration from the Swift app
 
-JSON file format is **backward-compatible** with the legacy Swift v0.3.1 app:
-- Same `app_data_dir` path
-- Same files: `profiles.json`, `settings.json`, `managed_pids.json`
-- Same `ProfileEnvelope { version, profiles }` envelope shape
+**The on-disk format is NOT compatible with the legacy Swift v0.3.1 app.**
+The Swift app used camelCase keys (`sshHostAlias`, `launchAtLogin`,
+`profileID`, `theme: "system"`); this app uses snake_case
+(`ssh_host_alias`, `launch_at_login`, `profile_id`, `theme: "System"`).
+A `profiles.json` written by one app is rejected by the other.
 
-You can switch between the Swift app and the Tauri app without losing data. (Once you switch to Tauri, going back to Swift would require downgrading the JSON envelope — out of scope here.)
+What *is* shared is the location — both apps read
+`~/Library/Application Support/top.lshgdut.janus-ssh/` (macOS) — and the
+file names (`profiles.json`, `settings.json`, `managed_pids.json`).
+
+To migrate, run the legacy app once, export the profiles you care about, and
+re-create them here. Making the two formats interoperable is tracked as a
+follow-up (see `docs/known-issues.md`).
 
 ## License
 
