@@ -58,22 +58,55 @@ in `src/lib/schemas/*.ts`. That is a breaking change for the frontend,
 and it would change the CLI's contract with the GUI as well — it needs its
 own decision, not a drive-by fix.
 
-## 2. `ManagedPIDService::sweep_orphans` never kills a live orphan
+## 2. An orphan is only killed when it can be proven to be ours
 
-**What it is.** `services/managed_pid_service.rs` sends the kill when
-`!process_is_alive(pid)` — that is, it tries to kill processes that are
-*already dead*. The signal goes nowhere, and the entry is counted as
-"killed" all the same.
+**What it is.** The PID registry (`managed_pids.json`) can carry the
+entries of an engine that died — a crash, a reboot. Its ssh children are
+still alive and still hold the local ports the tunnels were given, so a
+fresh engine has to take them down (the Swift engine's "扫描当前
+entries,杀掉还活着的进程").
 
-The condition is inverted with respect to what the sweep is for. The Swift
-original ("扫描当前 entries,杀掉还活着的进程") killed the processes that
-were **still alive** — the orphans a crashed or force-quit app left behind,
-still holding the local ports.
+That is **two functions**, and the split is the point:
 
-**Impact.** The orphan sweep does not sweep: an ssh process that outlived
-its app keeps running and keeps its local port bound. What the sweep *does*
-still do is delete the entries whose process is gone — which is what keeps
-a stale entry from refusing every later `tunnel start` for good.
+| Function | Who calls it | What it does |
+|---|---|---|
+| `prune_dead_entries()` | the engine's bootstrap (`engine.rs`) and the CLI's offline path (`cli/tunnel.rs`) | removes the entries whose process is gone. **It never signals anything.** |
+| `reap_live_orphans()` | the engine roles only — the GUI (`gui.rs`) and the daemon (`cli/daemon.rs`), which hold `engine.lock` | kills the processes that are still alive and removes their entries |
+
+**The two callers want opposite semantics, and that is why the sweep was
+split instead of flipped.** An engine role owns the engine, so every live
+entry belongs to a session that is over — by definition an orphan, and
+killing it is right. The CLI's offline path owns nothing: there, a live
+entry may belong to a tunnel that is still forwarding, and killing it
+would break a running tunnel. One condition cannot serve both; two
+functions can.
+
+There was one function before, and its condition was **inverted**: it
+signalled the processes that were *already dead* (`kill(-pid, …)` on a pid
+with no process behind it) and left the live ones running. The CLI was
+where that bit — after an app crash the port stayed taken, `tunnel start`
+failed with `ssh exited: code=Some(255) signal=None`, and nothing but
+`pkill` could clear it.
+
+**The kill reaches the process, not only its group.** `kill(-pid, …)`
+addresses the *process group* whose id is `pid` — and there is no such
+group unless the process leads it, so for a pid that is not a group
+leader the signal goes nowhere. The sweep signals the process **and** its
+group, and it only signals the group when the pid really leads one.
+(`ssh/ssh_process_manager.rs` does the same: `kill(-pid, …)` *and*
+`kill(pid, …)`.)
+
+**Impact.** A live orphan is only killed when it can be **proven** to be
+ours: the executable path recorded when the process was spawned has to be
+the path the process is running now. `managed_pids.json` is a plain JSON
+file the user can edit, and the system recycles pids — so killing a pid
+that has become somebody else's process would kill an innocent one. When
+the proof fails (the ssh binary was moved or replaced, the pid was
+recycled, the kernel will not say), the entry is removed and **the process
+is left alone**: the port stays taken, and the next `tunnel start` fails
+with `ssh exited: code=Some(255) signal=None` until the leftover is
+killed by hand. A missed kill is a stale port; a wrong kill is somebody
+else's work.
 
 **Workaround.** Kill the leftovers by hand (`pkill -f 'ssh -N -T'`) after a
 crash.
@@ -213,7 +246,9 @@ one at a time.
 - `Include` directives — `~` expansion, paths relative to `~/.ssh/`,
   `*`/`?` wildcards, a recursion limit of 16, and de-duplication;
 - `Host` lines with several aliases (`Host prod web` → two hosts);
-- trailing comments (`# …`) are stripped.
+- the `keyword=value` form (`HostName=example.com`), which `ssh` accepts;
+- comments: a `#` that starts a token begins a comment, a `#` inside a
+  token is an ordinary character (`p.example#bar.com` is a hostname).
 
 It does **not** implement:
 
@@ -342,3 +377,33 @@ system ssh, even for a user whose ssh lives elsewhere.
 **Workaround.** `ssh -G <alias>` in a terminal prints what ssh would really
 use — the same source of truth, and it honours the user's own ssh
 configuration.
+
+## 20. The `host list` test reads the developer's real `~/.ssh/config`
+
+**What it is.** `src-tauri/tests/cli_host.rs` runs `janus-ssh host list`
+against the **real** home directory: it never points `HOME` at a temporary
+directory first, so the test reads the SSH config of the machine it runs
+on. Its sibling `src-tauri/tests/cli_host_config.rs` does it the other way
+round — it puts `HOME` in a temp directory (in its own test binary, so the
+process-wide `HOME` cannot leak into the tests running beside it) and
+asserts both error branches deterministically.
+
+Two assertions in `cli_host.rs` also **branch on what the machine has**:
+with a config the answer is `SshHostUnknown`, without one it is
+`SshConfigMissing`. The test accepts either — so on a machine with a
+config the "no config at all" branch never runs, and on a CI runner the
+other one never does.
+
+**Impact.** The test is not hermetic. Its assertions do not depend on the
+*content* of the config (they are about the shape of the output), but it
+reads a file the test does not own, and each of the two error branches is
+only half covered. `cli_host_config.rs` already covers both branches; what
+is missing there is the **table** format that `cli_host.rs` checks.
+
+**Possible fix.** Give `cli_host.rs` its own temporary `HOME`, the way
+`cli_host_config.rs` does: build a temp home with a `.ssh/config` in it,
+run the command with `HOME` pointing there, and restore `HOME` afterwards.
+Because `HOME` is process-wide, the tests in that file have to take the
+same lock `cli_host_config.rs` takes — the file is already its own test
+binary, so it cannot disturb the other one.
+

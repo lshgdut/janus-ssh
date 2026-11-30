@@ -28,11 +28,18 @@ Janus SSH lets you manage **SSH port-forward profiles** — each profile maps to
 
 ## Architecture
 
-Three-layer backend (Command/Service/DAO) with React frontend:
+Three-layer backend (Command/Service/DAO) with a React frontend, plus a CLI
+and a headless engine daemon that drive the same engine over a local socket:
 
 ```
 src-tauri/src/                  Rust backend
-├── lib.rs                      # run() entry + plugin wiring + setup
+├── main.rs                     # the entry point — argv[1] decides GUI or CLI
+├── lib.rs                      # the module list
+├── gui.rs                      # the GUI role — the Tauri shell + the commands
+├── engine.rs                   # where the engine is assembled
+├── app_paths.rs                # the only entry point to the data directory
+├── posix.rs                    # the hand-written POSIX calls (no libc)
+├── logging.rs                  # the hand-written file-backed log subscriber
 ├── error.rs                    # AppError (thiserror)
 ├── settings.rs                 # AppSettings struct
 ├── schema_version.rs           # declarative migration envelope
@@ -60,10 +67,10 @@ src-tauri/src/                  Rust backend
 │   ├── command.rs              # the clap command tree
 │   ├── profile.rs  tunnel.rs  settings.rs  host.rs
 │   ├── daemon.rs               # the headless engine
+│   ├── owner.rs                # who owns the data files
 │   └── engine_link.rs          # finding / starting the engine
 ├── ipc/                        # the local engine IPC (Unix socket + token)
 │   ├── client.rs  server.rs  endpoint.rs  lock.rs
-├── engine.rs                   # where the engine is assembled
 └── ssh/                        # SSH subprocess layer
     ├── ssh_command_builder.rs
     └── ssh_process_manager.rs
@@ -197,6 +204,10 @@ JSON files live in `app_data_dir`:
 | Windows | `%APPDATA%\top.lshgdut.janus-ssh\` |
 
 Files: `profiles.json`, `settings.json`, `managed_pids.json`, `backups/`.
+
+The engine's runtime state lives in `run/`: `engine.lock` (the ownership
+lock — one engine at a time), `engine.json` (the registration: the socket
+address and the auth token) and `engine.sock` (the socket itself).
 
 ## Environment variables
 

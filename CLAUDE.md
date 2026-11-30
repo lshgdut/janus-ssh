@@ -51,7 +51,7 @@ commands/  →  services/  →  persistence/ (DAOs)
 cli/       →  ipc/       →  the same services
 ```
 
-- **`commands/`** — thin `#[tauri::command]` IPC handlers. They parse/validate UUIDs, call a service, and map `AppError → String` for transport. Every command must also be listed in the `generate_handler!` block in `gui.rs` (`src/gui.rs:157`) — that is the block the app routes them through. `commands/api.rs` holds the same bodies without the Tauri types, so the local IPC server can call them too — that is how the CLI reaches the engine.
+- **`commands/`** — thin `#[tauri::command]` IPC handlers. They parse/validate UUIDs, call a service, and map `AppError → String` for transport. Every command must also be listed in the `generate_handler!` block in `gui.rs` (`src-tauri/src/gui.rs`) — that is the block the app routes them through. `commands/api.rs` holds the same bodies without the Tauri types, so the local IPC server can call them too — that is how the CLI reaches the engine.
 - **`cli/`** — the clap command tree (`command.rs`) plus one module per subcommand (`profile.rs`, `tunnel.rs`, `settings.rs`, `host.rs`, `daemon.rs`). `owner.rs` decides who owns the data files; `engine_link.rs` finds a running engine or starts one.
 - **`ipc/`** — the local engine transport: a Unix socket plus a token (`client.rs`, `server.rs`, `endpoint.rs`, `lock.rs`).
 - **`engine.rs`** — `bootstrap()`: the one place the engine (DAOs + services + the shared process manager) is assembled.
@@ -59,7 +59,7 @@ cli/       →  ipc/       →  the same services
 - **`services/`** — business logic and state. `ServicesContainer` is the aggregator: it owns the DAO traits, the service instances, and the shared `SshProcessManager`. Commands reach services via `State<'_, ServicesContainer>`.
 - **`persistence/`** — DAO traits (`ProfileDAO`, `SettingsDAO`, `ManagedPIDDAO`) over `AtomicJsonStore`, which does tmp-file + fsync + rename writes, rolling backups in `backups/`, and a per-path mutex.
 - **`ssh/`** — `SshCommandBuilder` assembles `/usr/bin/ssh -N -T -L …` argv; `SshProcessManager` spawns it via tokio and streams `SshEvent`s over an mpsc channel.
-- **`app_paths.rs`** — the data directory (`JANUS_DATA_DIR`), computed the same way for all three roles; **`logging.rs`** — the `daemon.log` / `gui.log` files; **`posix.rs`** — the hand-declared `kill` / `setsid` calls.
+- **`app_paths.rs`** — the data directory (`JANUS_DATA_DIR`), computed the same way for all three roles; **`logging.rs`** — the `daemon.log` / `gui.log` files; **`posix.rs`** — the hand-declared POSIX calls (`kill`, `setsid`, `process_is_alive`, …). The crate has no `libc` dependency, so they are written out by hand — one file, one place to get the signatures right.
 - **`error.rs`** — one `AppError` enum (thiserror) for the whole backend; `domain.rs` holds the serde types; `settings.rs` holds `AppSettings`.
 
 State is held in `Arc<RwLock<…>>` / `Arc<Mutex<…>>`, not actors. `ProfileService` and `SettingsService` cache their data in memory and persist through the DAO on mutation; `SettingsService` has a diff-then-write guard so no-op updates never hit disk.
@@ -88,10 +88,13 @@ One binary, `janus-ssh`, dispatches on `argv[1]`:
   reports "not running" when there is none, and `tunnel status` falls back
   to the PID registry.
 
-`engine::bootstrap()` is where the engine is assembled, and it is the only
-thing the three roles share. **The CLI does not spawn ssh itself** — that
-would drop the `generations` / `user_requested_stop` / auto-reconnect
-invariants above, because they live in the engine's observation task.
+`engine::bootstrap()` is where the engine is assembled — the GUI role and
+the headless daemon role both call it. **The CLI never assembles one**:
+it drives a running engine over the local IPC, or, with no engine, it
+works on the JSON files through the same DAO layer. **The CLI does not
+spawn ssh itself** — that would drop the `generations` /
+`user_requested_stop` / auto-reconnect invariants above, because they live
+in the engine's observation task.
 
 ### Frontend — layered (`src/`)
 
