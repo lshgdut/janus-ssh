@@ -1,4 +1,4 @@
-## [unreleased]
+## [0.4.1] - 2026-11-30
 
 ### 🚀 Features
 
@@ -109,6 +109,7 @@
 - 让架构文档与 ADR 反映 CLI 与 IPC 的真实结构
 - *(cli)* 让 host list 的测试不再读开发者真实的 ssh 配置
 - 把常用命令与发版流程接回 Makefile
+- 重新生成 CHANGELOG.md
 
 ### 🚜 Refactor
 
