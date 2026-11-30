@@ -154,6 +154,24 @@ The CLI's limits — the ones that are still true today — are listed in
 
 ## Development
 
+Every command below is also a `make` target — `make help` lists them all.
+
+| Command | What it does |
+|---|---|
+| `make install` | install the frontend dependencies (frozen lockfile, like CI) |
+| `make dev` | run the app with hot reload (Vite + Rust) |
+| `make build` | build the release app bundle (.app / .dmg) |
+| `make test` | the Rust tests and the frontend tests |
+| `make test-rust` | the Rust tests only (headless — no Tauri, no webkit) |
+| `make lint` | typecheck the frontend and lint the Rust |
+| `make fmt` | format the Rust and the frontend |
+| `make ci` | exactly what CI runs |
+| `make cli ARGS="profile list"` | run the CLI |
+| `make doctor` | check that the toolchain is there |
+| `make clean` | remove the build artifacts |
+
+The raw commands, if you would rather not go through make:
+
 ```bash
 # Install dependencies
 pnpm install
@@ -183,6 +201,52 @@ pnpm test:run
 > bundle fine — replace them with the real icons before a release. The
 > source image is **not committed**, so `pnpm tauri icon` cannot be re-run
 > from a fresh clone: bring your own source image to regenerate them.
+
+## Release
+
+The version lives in **four** files, and `scripts/release.sh` is the only
+thing that knows where:
+
+| File | What it is |
+|---|---|
+| `src-tauri/Cargo.toml` | the source of truth — `env!("CARGO_PKG_VERSION")` reads it, so it is also the version the CLI reports (`--version`) and the one the IPC handshake carries |
+| `src-tauri/Cargo.lock` | the lockfile entry for the local package — CI runs `cargo test --locked`, so it has to follow the manifest |
+| `src-tauri/tauri.conf.json` | the bundle's version — the `.app` / `.dmg` file names and the About panel |
+| `package.json` | the npm package's version |
+
+```bash
+make version                 # print the version in every source, and whether they agree
+make bump VERSION=0.4.1      # write it everywhere (a patch bump when VERSION is omitted)
+make release VERSION=0.4.1   # bump + build the .app and the .dmg
+make tag                     # tag the current commit as v<version>
+make changelog               # regenerate CHANGELOG.md from the commit history
+git push origin v0.4.1       # → the release workflow builds and publishes
+```
+
+`make release` does the bump **and** the build in one go, so the release
+itself is three commands:
+
+```bash
+make release VERSION=0.4.1                        # bump + build
+git commit -am "🔖 chore(release): bump 0.4.0 → 0.4.1"
+make tag                                          # → v0.4.1
+make changelog                                    # the new section is named 0.4.1
+git push origin v0.4.1                            # → the workflow publishes it
+```
+
+The order matters in one place: git-cliff names a changelog section after
+the tag it contains, so the new section reads "unreleased" until the tag
+exists — tag before `make changelog`.
+
+`make changelog` needs [git-cliff](https://github.com/orhun/git-cliff)
+(`brew install git-cliff`). It regenerates `CHANGELOG.md` and commits it —
+`NO_COMMIT=1 make changelog` writes the file without committing.
+
+`.github/workflows/release.yml` runs on a `v*` tag: it checks that the tag
+and the sources agree, builds the bundles, signs and notarizes them, and
+publishes them as a GitHub release. Signing is optional — without the
+Apple secrets the bundle is unsigned, which is what a local `make release`
+produces. The secrets it wants are listed at the top of the workflow.
 
 ### Prerequisites
 

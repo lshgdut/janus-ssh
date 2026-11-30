@@ -378,3 +378,19 @@ system ssh, even for a user whose ssh lives elsewhere.
 use — the same source of truth, and it honours the user's own ssh
 configuration.
 
+
+## 20. The tree was never formatted by rustfmt or prettier
+
+**What it is.** `cargo fmt --all -- --check` reports diffs in **48** Rust
+files, and `prettier --check "src/**/*.{ts,tsx,css}"` reports **35**
+frontend files. The code was written by hand and never run through a
+formatter: both tools are configured (`cargo fmt`, the `format` script), but
+nobody has run them over the tree.
+
+**Impact.** `make fmt-check` is red on a clean checkout. Nothing is broken
+by it — rustfmt and prettier are semantics-preserving — but the first
+person to run `make fmt` gets a very large diff that has nothing to do with
+their own change.
+
+**Workaround.** Run `make fmt` once, on its own, and land it as a separate
+commit. After that `make fmt-check` is a real gate.

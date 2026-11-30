@@ -14,6 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check the version is consistent
+        # The version lives in four files (scripts/release.sh knows them).
+        # A half-finished bump — Cargo.toml bumped, the lockfile not — would
+        # break `cargo test --locked` further down with a confusing error.
+        run: bash scripts/release.sh show
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 

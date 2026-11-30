@@ -12,6 +12,10 @@ Canonical design docs: `docs/architecture.md` and `docs/adr/0011-0013` (layering
 
 ## Commands
 
+`make help` lists the same commands as targets (`make dev`, `make test`,
+`make lint`, `make ci`, `make cli ARGS="profile list"`, …) — the Makefile is
+a thin wrapper, the commands below are the source of truth.
+
 ```bash
 pnpm install                  # Node 22+, pnpm 10 (packageManager pinned to pnpm@10.12.3)
 
@@ -39,6 +43,15 @@ the frontend assets.
 CI (`.github/workflows/ci.yml`) has three jobs: `cargo test --locked
 --no-default-features` (ubuntu), `tsc --noEmit` + `pnpm build` (ubuntu), and
 `pnpm tauri build --bundles app,dmg` (macOS). CI does **not** run vitest.
+
+The release commands are in `scripts/release.sh` — the Makefile targets are
+`make version`, `make bump`, `make release`, `make tag` and `make
+changelog`. The version is written in **four** files, and that script is the
+only thing that knows where: `src-tauri/Cargo.toml` (the source of truth —
+`env!("CARGO_PKG_VERSION")` reads it), `src-tauri/Cargo.lock` (CI runs
+`cargo test --locked`, so it has to follow), `src-tauri/tauri.conf.json`
+(the bundle) and `package.json`. `scripts/release.sh show` reports the
+drift, and CI runs it.
 
 ## Architecture
 
