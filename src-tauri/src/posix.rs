@@ -70,6 +70,104 @@ pub fn process_is_alive(pid: i32) -> bool {
     }
 }
 
+/// The path of the executable a process is running.
+///
+/// `None` when the path cannot be read — **the caller has to treat that
+/// as "nothing is known about this process"**, never as "it is ours".
+/// (The Swift engine asked the same question with `proc_pidpath`.)
+///
+/// **Linux** — `/proc/<pid>/exe` is a symlink to the binary the process
+/// was started from. **macOS** — `proc_pidpath` is the kernel's own
+/// answer to the same question.
+#[cfg(target_os = "linux")]
+pub fn process_exe_path(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(link.to_string_lossy().into_owned())
+}
+
+/// The path of the executable a process is running — macOS.
+///
+/// `proc_pidpath` is part of libSystem, so no extra dependency is needed.
+#[cfg(target_os = "macos")]
+pub fn process_exe_path(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    /// `PROC_MAXPATHLEN` — the kernel's own limit.
+    const MAX_PATH: usize = 4096;
+    let mut buffer = [0u8; MAX_PATH];
+    // SAFETY: the buffer is `MAX_PATH` bytes long and its length goes
+    // along with it, so the kernel writes at most that many bytes into
+    // it. The result is the number of bytes it wrote.
+    let written = unsafe {
+        proc_pidpath(
+            pid,
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            MAX_PATH as i32,
+        )
+    };
+    if written <= 0 {
+        // The process is gone, or it belongs to somebody else and the
+        // kernel will not say.
+        return None;
+    }
+    let bytes = &buffer[..written as usize];
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+/// The path of the executable a process is running — nowhere to ask.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_exe_path(_pid: i32) -> Option<String> {
+    None
+}
+
+// `proc_pidpath` — the path of the executable a process runs.
+//
+// Declared by hand: the crate has no `libc` dependency, and macOS keeps
+// this one in libSystem.
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
+}
+
+/// Does this process lead its own process group?
+///
+/// **The group kill only reaches the group when the pid is its leader.**
+/// `kill(-pid, …)` addresses the process group whose id is `pid` — and
+/// there is no such group unless the process leads it. The ssh children
+/// this app spawns do (they are given a group of their own), but a pid
+/// out of a registry the user can edit is not guaranteed to be one.
+///
+/// The answer decides whether the group may be signalled at all: a
+/// `kill(-pid, …)` for a pid that is **not** a leader would address some
+/// *other* group — so the check is what keeps the group kill safe.
+pub fn is_process_group_leader(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `getpgid` only reads the process table — it changes
+        // nothing and it cannot fail in a way that matters here. A pid
+        // that is gone (or that lives in another session) answers `-1`.
+        unsafe { getpgid(pid) == pid }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+// `getpgid` — the process group a process belongs to.
+#[cfg(unix)]
+extern "C" {
+    fn getpgid(pid: i32) -> i32;
+}
+
 /// Start a new session — detach from the controlling terminal.
 ///
 /// This is what `setsid(2)` does: the calling process becomes the leader of
@@ -116,5 +214,44 @@ mod tests {
         // A pid that cannot exist.
         assert!(!process_is_alive(0));
         assert!(!process_is_alive(-1));
+    }
+
+    /// The executable path is the **proof** that a pid is still ours.
+    #[cfg(unix)]
+    #[test]
+    fn the_executable_path_is_the_path_of_the_running_binary() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let path = process_exe_path(pid).expect("the path of a running process");
+        assert!(path.ends_with("sleep"), "got: {path}");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// A process that is gone has no path — and therefore no proof.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_is_gone_has_no_executable_path() {
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id() as i32;
+        gone.wait().unwrap();
+        assert_eq!(process_exe_path(pid), None, "a reaped process has no path");
+        assert_eq!(process_exe_path(0), None, "pid 0 is not a process");
+    }
+
+    /// The group kill only reaches the group when the pid **leads** it.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_child_does_not_lead_a_process_group() {
+        // The child is in **our** group: it does not lead one, so a
+        // `kill(-pid, …)` would address somebody else's group.
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        assert!(
+            !is_process_group_leader(pid),
+            "a plain child must not be taken for a group leader"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

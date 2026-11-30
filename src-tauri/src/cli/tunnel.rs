@@ -419,13 +419,17 @@ async fn running_pid(id: &Uuid) -> Result<Option<i32>, AppError> {
     }
 }
 
-/// Sweep the PID registry of the entries whose process is gone.
+/// Prune the PID registry of the entries whose process is gone.
 ///
-/// **The engine's own routine** — the same `sweep_orphans` the engine
-/// runs when it starts. An engine that died (a crash, a reboot) leaves
-/// its entries behind, and offline the registry is the only authority:
-/// an entry for a process that is gone would refuse every start, for
-/// good, with no way out.
+/// **Only the dead entries are removed.** A live entry may belong to a
+/// tunnel that is still forwarding — killing it here would break a
+/// running tunnel. (The engine's own orphan sweep does kill the live
+/// ones, but only the process that **owns** the engine may do that — see
+/// [`crate::engine::reap_live_orphans`].)
+///
+/// An engine that died (a crash, a reboot) leaves its entries behind, and
+/// offline the registry is the only authority: an entry for a process
+/// that is gone would refuse every start, for good, with no way out.
 ///
 /// The registry is only written when **no engine is running**: the
 /// engine lock is taken for the sweep, and **every engine role holds
@@ -447,15 +451,15 @@ async fn sweep_registry() -> Result<(), AppError> {
     let service = crate::services::managed_pid_service::ManagedPIDService::new(Arc::new(
         crate::persistence::managed_pid_dao::JsonManagedPIDDAO::new(store),
     ));
-    match service.sweep_orphans().await {
+    match service.prune_dead_entries().await {
         Ok(swept) => {
-            tracing::debug!(swept, "the pid registry was swept");
+            tracing::debug!(swept, "the pid registry was pruned");
         }
         Err(e) => {
             // The sweep is a clean-up, not a step the command cannot do
             // without: the registry stays the authority, and the command
             // goes on.
-            tracing::warn!(error = %e, "the pid registry could not be swept");
+            tracing::warn!(error = %e, "the pid registry could not be pruned");
         }
     }
     Ok(())

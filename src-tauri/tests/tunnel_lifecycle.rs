@@ -817,6 +817,60 @@ async fn stop_all_keeps_the_diagnostics_of_a_tunnel_that_is_already_down() {
     std::env::remove_var("JANUS_SSH_BIN");
 }
 
+/// The tunnels go with the app.
+///
+/// The ssh processes are the engine's children: an ssh that outlives the
+/// app keeps the local ports the tunnels were given, and it looks like a
+/// tunnel nobody owns — the next engine finds it as an orphan, but the
+/// port is taken until then.
+///
+/// This is the routine the GUI's exit path calls
+/// ([`engine::stop_every_tunnel`]); the daemon's exit path calls it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tunnels_are_stopped_when_the_engine_goes_away() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (script, log) = fake_ssh(dir.path());
+    std::env::set_var("JANUS_SSH_BIN", &script);
+
+    let profile_id = write_profile(dir.path(), "demo", false);
+    let engine = engine::bootstrap(dir.path()).await.unwrap();
+
+    engine.tunnel_service.start(profile_id).await.unwrap();
+    let pid = engine
+        .tunnel_service
+        .get(&profile_id)
+        .await
+        .unwrap()
+        .pid
+        .expect("a running tunnel has a pid");
+    assert_eq!(
+        wait_for_start_count(&log, 1, Duration::from_secs(10)).await,
+        1,
+        "the fake ssh started once"
+    );
+    assert!(process_is_alive(pid), "the ssh process is running");
+
+    // The app is going away.
+    let stopped = engine::stop_every_tunnel(&engine).await.expect("the tunnels stop");
+
+    assert_eq!(stopped, 1, "one tunnel was stopped");
+    // **The ssh process did not outlive the app.**
+    assert!(!process_is_alive(pid), "the ssh process is gone");
+    // The tunnel says so.
+    let tunnel = engine.tunnel_service.get(&profile_id).await.unwrap();
+    assert_eq!(tunnel.state, TunnelState::Stopped, "{tunnel:?}");
+    // And the PID registry is clean — the next engine has nothing to
+    // sweep.
+    assert!(
+        read_registry(dir.path()).is_empty(),
+        "the registry is cleaned: {:?}",
+        read_registry(dir.path())
+    );
+
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
 /// An ssh manager whose process never reports its exit.
 ///
 /// The tunnel can therefore never reach `Stopped` — a stop of it times
@@ -847,7 +901,6 @@ impl SshProcessManaging for SilentSshManager {
     async fn terminate_all(&self) -> Result<(), AppError> {
         Ok(())
     }
-    fn terminate_all_now(&self) {}
 }
 
 /// An engine whose ssh process refuses to die.
@@ -1394,14 +1447,22 @@ async fn wait_for_engine(timeout: Duration) -> janus_ssh_lib::cli::engine_link::
     }
 }
 
-/// The engine sweeps the registry it inherits.
+/// The engine prunes the registry it inherits.
 ///
 /// An engine that died — a crash, a reboot — leaves its entries behind,
-/// and the process they name is gone. The next engine sweeps them: a
+/// and the process they name is gone. The next engine prunes them: a
 /// stale entry would otherwise refuse every later start, for good.
 ///
-/// **Only the dead one is swept.** A live process is never touched: the
-/// sweep removes garbage, it does not decide what is running.
+/// **Only the dead one is pruned.** A live process is never touched: the
+/// prune removes garbage, it does not decide what is running.
+///
+/// **And it is never killed either.** `engine::bootstrap` is called by
+/// everybody — including the tests, which do **not** hold the engine
+/// lock. Killing a live process there would take down an ssh process
+/// that belongs to somebody else (another test, another app). The
+/// orphan sweep — the half that kills the live ones — belongs to the
+/// process that **owns** the engine, and it lives in `gui.rs` and
+/// `cli/daemon.rs`, not here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_engine_sweeps_the_entries_of_an_engine_that_died() {
     let _guard = env_guard();
@@ -1412,7 +1473,7 @@ async fn the_engine_sweeps_the_entries_of_an_engine_that_died() {
     let dead_pid = dead.id() as i32;
     dead.wait().unwrap();
 
-    // A process that stays alive — the sweep must not touch it.
+    // A process that stays alive — the prune must not touch it.
     let mut alive = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let alive_pid = alive.id() as i32;
 
@@ -1444,6 +1505,13 @@ async fn the_engine_sweeps_the_entries_of_an_engine_that_died() {
         left[0]["pid"].as_i64(),
         Some(alive_pid as i64),
         "the live entry survives the sweep: {left:?}"
+    );
+    // **The process is still running.** The bootstrap does not hold the
+    // engine lock, so it must not kill anything: the live entry may
+    // belong to a tunnel that is still forwarding.
+    assert!(
+        process_is_alive(alive_pid),
+        "the bootstrap killed a live process it does not own"
     );
 
     let _ = alive.kill();

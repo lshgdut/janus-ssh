@@ -69,6 +69,16 @@ impl TunnelService {
     /// The `&Arc<Self>` is what lets the observation task restart the tunnel
     /// by itself when the ssh process dies (see [`TunnelService::reconnect`]).
     pub async fn start(self: &Arc<Self>, profile_id: Uuid) -> Result<(), AppError> {
+        // **The state, the pid and the generation are read together.**
+        //
+        // The generation names the live process of a profile, and the
+        // state says whether a launch is on its way. Read one after the
+        // other, they can disagree — and a start that acted on a stale
+        // generation would spawn a second ssh process next to the one
+        // that is coming up. The first one would be orphaned: nobody
+        // would watch it, and it would hold its ports for good.
+        let (state, pid, generation) = self.snapshot(&profile_id).await;
+
         // **A tunnel that is up is not started again.**
         //
         // A second ssh process would orphan the first one: the launch
@@ -78,21 +88,41 @@ impl TunnelService {
         // has the same guard — the GUI/API path did not, and the
         // `Reconnecting` state made the path reachable.
         //
-        // A tunnel that is **reconnecting** is a different case: its
-        // process is gone and its retry is waiting. The user asked for
-        // the tunnel to be up, so it is started — the pending retry
-        // loses the generation check and does not spawn a second
-        // process.
-        if let Some(pid) = self.live_pid(&profile_id).await {
-            let name = self.profile_name(&profile_id).await;
-            return Err(AppError::ProfileAlreadyRunning { name, pid });
+        // A **dead** pid does not count: the tunnel's state can lag
+        // behind reality (the observation task only learns that the ssh
+        // process died when the process manager reports the exit), and a
+        // start must not be blocked by a process that is not there any
+        // more.
+        if let Some(pid) = pid {
+            if matches!(state, Some(TunnelState::Running) | Some(TunnelState::Stopping))
+                && crate::posix::process_is_alive(pid)
+            {
+                let name = self.profile_name(&profile_id).await;
+                return Err(AppError::ProfileAlreadyRunning { name, pid });
+            }
+        }
+
+        // **A launch that is on its way is not started again.** Its ssh
+        // process is coming up — and it is the launch that owns the
+        // profile. A second start here would spawn a second process, and
+        // the one that is coming up would be orphaned.
+        //
+        // The tunnel is not `Running` yet, so there is nothing to report
+        // as "already running": the start is simply already on its way.
+        if state == Some(TunnelState::Starting) {
+            info!(profile_id = %profile_id, "the tunnel is already starting");
+            return Ok(());
         }
 
         // Defense-in-depth: clear stale user_stop flag
         self.reconnect.mark_user_stop(profile_id, false).await;
         self.user_requested_stop.lock().await.remove(&profile_id);
 
-        match self.launch(profile_id, None).await? {
+        // **The launch is guarded by the generation.** The manual start
+        // goes through the same check the reconnect does: a launch that
+        // took over the profile in the meantime owns it, and its ssh
+        // process is the live one.
+        match self.launch(profile_id, generation).await? {
             LaunchOutcome::Started { handle, generation } => {
                 self.observe(handle, profile_id, generation)
             }
@@ -102,36 +132,31 @@ impl TunnelService {
             // The user stopped it while it was starting — the stop path
             // owns the state.
             LaunchOutcome::Stopped => {}
-            // Nobody else can supersede a manual start.
-            LaunchOutcome::Superseded => {}
+            // Somebody else owns the tunnel: their ssh process is the
+            // live one, and a second one would orphan it.
+            LaunchOutcome::Superseded => {
+                info!(profile_id = %profile_id, "the tunnel was started by somebody else");
+            }
         }
         Ok(())
     }
 
-    /// The pid of a **live** ssh process of this profile — `None` when
-    /// there is none.
+    /// The state, the pid and the generation of a profile — read together.
     ///
-    /// A dead pid does not count: the tunnel's state can lag behind
-    /// reality (the observation task only learns that the ssh process
-    /// died when the process manager reports the exit), and a start must
-    /// not be blocked by a process that is not there any more. What the
-    /// check really protects against is a *live* ssh process being
-    /// orphaned by a second start — the same rule the CLI applies
-    /// (spec §7.2, risk R8).
-    async fn live_pid(&self, profile_id: &Uuid) -> Option<i32> {
-        let pid = {
-            let tunnels = self.tunnels.lock().await;
-            let tunnel = tunnels.get(profile_id)?;
-            if !matches!(tunnel.state, TunnelState::Running | TunnelState::Stopping) {
-                return None;
-            }
-            tunnel.pid?
+    /// **The three of them are read under the same locks.** The
+    /// generation names the live process of a profile and the state says
+    /// whether a launch is on its way; read one after the other they
+    /// could disagree, and the caller would act on a pair that never
+    /// existed.
+    async fn snapshot(&self, profile_id: &Uuid) -> (Option<TunnelState>, Option<i32>, u64) {
+        let tunnels = self.tunnels.lock().await;
+        let generations = self.generations.lock().await;
+        let (state, pid) = match tunnels.get(profile_id) {
+            Some(tunnel) => (Some(tunnel.state), tunnel.pid),
+            None => (None, None),
         };
-        if crate::posix::process_is_alive(pid) {
-            Some(pid)
-        } else {
-            None
-        }
+        let generation = generations.get(profile_id).copied().unwrap_or(0);
+        (state, pid, generation)
     }
 
     /// The name of a profile — its id when the profile is gone.
@@ -144,11 +169,12 @@ impl TunnelService {
 
     /// Launch the ssh process of a profile.
     ///
-    /// `expected_generation` — when it is set, the launch is abandoned
-    /// unless the profile's generation still matches. It is how the
-    /// reconnect path knows that nobody has restarted the tunnel by hand in
-    /// the meantime: without it a reconnect and a manual start could both
-    /// spawn an ssh process, and the first one would be orphaned.
+    /// `expected_generation` — the generation this launch is allowed to
+    /// take over. The launch is abandoned unless the profile's generation
+    /// still matches: somebody else has restarted the tunnel in the
+    /// meantime, and their ssh process is the live one. Without it a
+    /// reconnect and a manual start could both spawn an ssh process, and
+    /// the first one would be orphaned.
     ///
     /// Returns what the launch did — the process handle and the generation
     /// it belongs to (the caller watches the process with
@@ -156,7 +182,7 @@ impl TunnelService {
     async fn launch(
         &self,
         profile_id: Uuid,
-        expected_generation: Option<u64>,
+        expected_generation: u64,
     ) -> Result<LaunchOutcome, AppError> {
         let profile = {
             let ps = self.profile_service.read().await;
@@ -171,33 +197,68 @@ impl TunnelService {
         let cmd = SshCommandBuilder::new()
             .build(&profile)
             .map_err(|e| AppError::SshConfigResolutionFailed { alias: profile.ssh_host_alias.clone(), reason: e })?;
+        // The binary that is really run — the one the registry is checked
+        // against when an orphan is reaped.
         let exe_path = cmd.executable.clone();
 
-        // Bump generation BEFORE launching
-        let generation = {
-            let mut g = self.generations.lock().await;
-            // The user may have asked for a stop while we were on our way
-            // here. The flag is checked **under the same lock as the
-            // generation bump**: a stop that lands between the check and
-            // the spawn must not be undone by a tunnel that comes up
-            // afterwards — the CLI would say "stopped" while the ssh
-            // process runs.
+        // **The generation is bumped and the launch is announced
+        // together.**
+        //
+        // The generation names the live process of a profile: it moves
+        // when a process is started, and it moves **back** when a launch
+        // fails and no process was created.
+        //
+        // The **state** moves with it: while the ssh process is coming up
+        // the tunnel says `Starting`. That is what tells a start that
+        // lands in this window that there is already a launch on its way
+        // — without it, a manual start would spawn a second process and
+        // orphan the one that is coming up.
+        //
+        // Both are done **under one lock**, and the flag the user sets is
+        // checked under the same one: a stop that lands between the check
+        // and the spawn must not be undone by a tunnel that comes up
+        // afterwards — the CLI would say "stopped" while the ssh process
+        // runs.
+        let (generation, previous_state) = {
+            let mut tunnels = self.tunnels.lock().await;
+            let mut generations = self.generations.lock().await;
             if self.user_requested_stop.lock().await.contains(&profile_id) {
                 info!(profile_id = %profile_id, "not starting: the user stopped the tunnel");
                 return Ok(LaunchOutcome::Stopped);
             }
-            let cur = g.get(&profile_id).copied().unwrap_or(0);
-            if let Some(expected) = expected_generation {
-                if cur != expected {
-                    // Somebody else has restarted this profile in the
-                    // meantime — their ssh process is the live one.
-                    info!(profile_id = %profile_id, "the tunnel was restarted already — not reconnecting");
-                    return Ok(LaunchOutcome::Superseded);
-                }
+            let current = generations.get(&profile_id).copied().unwrap_or(0);
+            if current != expected_generation {
+                // Somebody else has restarted this profile in the
+                // meantime — their ssh process is the live one.
+                info!(profile_id = %profile_id, "the tunnel was restarted already — not starting a second process");
+                return Ok(LaunchOutcome::Superseded);
             }
-            let next = cur + 1;
-            g.insert(profile_id, next);
-            next
+            let next = current + 1;
+            generations.insert(profile_id, next);
+
+            // **The launch is announced.**
+            let previous_state = match tunnels.get_mut(&profile_id) {
+                Some(tunnel) => {
+                    let previous = tunnel.state;
+                    tunnel.state = TunnelState::Starting;
+                    Some(previous)
+                }
+                None => {
+                    tunnels.insert(
+                        profile_id,
+                        Tunnel {
+                            profile_id,
+                            state: TunnelState::Starting,
+                            pid: None,
+                            started_at: None,
+                            stopped_at: None,
+                            last_error: None,
+                        },
+                    );
+                    None
+                }
+            };
+            (next, previous_state)
         };
 
         let handle = match self.ssh_manager.launch(profile_id, cmd).await {
@@ -213,9 +274,27 @@ impl TunnelService {
                 // The rollback is **conditional**: a launch that came
                 // along in the meantime owns the profile now, and its
                 // generation must not be undone.
-                let mut g = self.generations.lock().await;
-                if g.get(&profile_id) == Some(&generation) {
-                    g.insert(profile_id, generation.saturating_sub(1));
+                let mut tunnels = self.tunnels.lock().await;
+                let mut generations = self.generations.lock().await;
+                if generations.get(&profile_id) == Some(&generation) {
+                    generations.insert(profile_id, generation.saturating_sub(1));
+                    // **The launch is over** — the state goes back to
+                    // what it was before the launch announced itself. A
+                    // tunnel that says `Starting` forever is a tunnel
+                    // that is coming up and never comes.
+                    let remove = match tunnels.get_mut(&profile_id) {
+                        Some(tunnel) if tunnel.state == TunnelState::Starting => match previous_state {
+                            Some(previous) => {
+                                tunnel.state = previous;
+                                false
+                            }
+                            None => true,
+                        },
+                        _ => false,
+                    };
+                    if remove {
+                        tunnels.remove(&profile_id);
+                    }
                 }
                 return Err(e);
             }
@@ -235,12 +314,23 @@ impl TunnelService {
             if let Some(pid) = pid {
                 self.ssh_manager.terminate_pid(profile_id, pid).await.ok();
             }
+            // **The tunnel is stopped.** Nothing else is going to write
+            // it: the observation task is never started for a process
+            // that was killed on its way up, and a stop that is waiting
+            // for `Stopped` would wait out its whole timeout for a state
+            // that was never coming.
+            self.mark_stopped_after_launch(profile_id, generation).await;
             return Ok(LaunchOutcome::Stopped);
         }
 
         // Track managed PID
         if let Some(pid) = pid {
-            self.managed_pid.track(pid, exe_path, profile_id).await.ok();
+            // **The path of the binary that is really running.** It is
+            // the proof the orphan sweep needs: the path the process is
+            // running *now* has to be the path that was recorded here,
+            // or the sweep cannot tell our ssh from somebody else's.
+            let recorded = crate::posix::process_exe_path(pid).unwrap_or(exe_path);
+            self.managed_pid.track(pid, recorded, profile_id).await.ok();
         }
 
         // Update tunnel state
@@ -257,6 +347,27 @@ impl TunnelService {
         }
 
         Ok(LaunchOutcome::Started { handle, generation })
+    }
+
+    /// Write `Stopped` for a launch that was killed on its way up.
+    ///
+    /// The tunnel was announced as `Starting`, and the process it started
+    /// is gone: the tunnel is stopped. **Nobody else writes it** — the
+    /// observation task is never created for a process that was killed
+    /// before it came up — and a stop that is waiting for `Stopped` would
+    /// wait out its whole timeout for a state that was never coming.
+    ///
+    /// The generation is checked: a launch that came along in the
+    /// meantime owns the profile now, and its state is not ours to write.
+    async fn mark_stopped_after_launch(&self, profile_id: Uuid, generation: u64) {
+        let mut tunnels = self.tunnels.lock().await;
+        let generations = self.generations.lock().await;
+        if generations.get(&profile_id).copied() != Some(generation) {
+            return;
+        }
+        if let Some(tunnel) = tunnels.get_mut(&profile_id) {
+            tunnel.mark_stopped(chrono::Utc::now());
+        }
     }
 
     /// Watch an ssh process and record what happens to it.
@@ -533,7 +644,7 @@ impl TunnelService {
             }
 
             info!(profile = %profile.name, "auto-reconnect starting");
-            match self.launch(profile_id, Some(generation)).await {
+            match self.launch(profile_id, generation).await {
                 Ok(LaunchOutcome::Started { handle, generation }) => {
                     self.observe(handle, profile_id, generation);
                     // The backoff is **not** reset here. The counter counts the
@@ -628,8 +739,22 @@ impl TunnelService {
         // tunnel is up.
         self.ssh_manager.terminate(profile_id).await?;
 
-        // What is the tunnel doing right now?
-        let state = { self.tunnels.lock().await.get(&profile_id).map(|t| t.state) };
+        // **The state and the generation are read together.** The
+        // generation is the guard for every write below: a start that
+        // lands while the stop is waiting owns the profile now, and its
+        // tunnel must not be closed out by a stop that is on its way out.
+        //
+        // The two are read under the same locks on purpose — read one
+        // after the other, they could describe two different moments, and
+        // the guard would be a guard against nothing.
+        let (state, generation) = {
+            let tunnels = self.tunnels.lock().await;
+            let generations = self.generations.lock().await;
+            let state = tunnels.get(&profile_id).map(|t| t.state);
+            let generation = generations.get(&profile_id).copied().unwrap_or(0);
+            (state, generation)
+        };
+
         match state {
             // Nothing was ever started for this profile.
             None => return Ok(()),
@@ -643,10 +768,7 @@ impl TunnelService {
             // so the tunnel is stopped right here instead of waiting for
             // an observation task that will never come.
             Some(TunnelState::Error) | Some(TunnelState::Reconnecting) => {
-                let mut tunnels = self.tunnels.lock().await;
-                if let Some(tunnel) = tunnels.get_mut(&profile_id) {
-                    tunnel.mark_stopped(chrono::Utc::now());
-                }
+                self.mark_stopped_if_ours(profile_id, generation).await;
                 return Ok(());
             }
             Some(_) => {}
@@ -657,6 +779,14 @@ impl TunnelService {
         // `Stopped` already.
         {
             let mut tunnels = self.tunnels.lock().await;
+            let generations = self.generations.lock().await;
+            if generations.get(&profile_id).copied() != Some(generation) {
+                // The tunnel was restarted while the stop was on its
+                // way: the tunnel that is there now belongs to somebody
+                // else, and it is not ours to stop.
+                info!(profile_id = %profile_id, "the tunnel was restarted while it was being stopped");
+                return Ok(());
+            }
             if let Some(tunnel) = tunnels.get_mut(&profile_id) {
                 if tunnel.state != TunnelState::Stopped {
                     tunnel.mark_stopping();
@@ -677,6 +807,24 @@ impl TunnelService {
                 let now = chrono::Utc::now();
                 {
                     let mut tunnels = self.tunnels.lock().await;
+                    let generations = self.generations.lock().await;
+                    // **The generation is checked under the same lock as
+                    // the write.**
+                    //
+                    // A start that landed while the stop was waiting owns
+                    // the profile now: its ssh process is alive and
+                    // forwarding ports, and a tunnel that says `Error`
+                    // looks idle to the daemon's idle watchdog — which
+                    // would then walk away from it and take the ssh
+                    // process with it. **The live tunnel is not ours to
+                    // close out.**
+                    if generations.get(&profile_id).copied() != Some(generation) {
+                        info!(
+                            profile_id = %profile_id,
+                            "not marking the tunnel failed: it was restarted while the stop was waiting"
+                        );
+                        return Err(e);
+                    }
                     if let Some(tunnel) = tunnels.get_mut(&profile_id) {
                         if tunnel.state != TunnelState::Stopped {
                             tunnel.mark_failed(
@@ -691,6 +839,22 @@ impl TunnelService {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// Write `Stopped` — but only if the tunnel is still the one we stopped.
+    ///
+    /// The generation is the guard: a start that landed in the meantime
+    /// owns the profile, and its tunnel must not be closed out by a stop
+    /// that is on its way out.
+    async fn mark_stopped_if_ours(&self, profile_id: Uuid, generation: u64) {
+        let mut tunnels = self.tunnels.lock().await;
+        let generations = self.generations.lock().await;
+        if generations.get(&profile_id).copied() != Some(generation) {
+            return;
+        }
+        if let Some(tunnel) = tunnels.get_mut(&profile_id) {
+            tunnel.mark_stopped(chrono::Utc::now());
         }
     }
 

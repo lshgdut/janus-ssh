@@ -16,8 +16,8 @@ use crate::ipc::method as methods;
 use crate::ipc::rejection;
 use crate::ipc::role;
 use crate::ipc::{
-    io_err, write_frame, ClientFrame, EngineInfo, EngineInfoResponse, ServerFrame, WireError,
-    PROTOCOL_VERSION, SOCKET_FILE,
+    read_frame_line, write_frame, ClientFrame, EngineInfo, EngineInfoResponse, ServerFrame,
+    WireError, PROTOCOL_VERSION, SOCKET_FILE,
 };
 use crate::services::services_container::ServicesContainer;
 use crate::settings::AppSettings;
@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
@@ -207,13 +207,16 @@ async fn handle_connection(
 ) -> Result<ConnectionOutcome, AppError> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
-    let mut line = String::new();
 
     // --- handshake ---
-    if reader.read_line(&mut line).await.map_err(io_err)? == 0 {
+    //
+    // **The line is read with a ceiling.** The socket is on the user's
+    // machine: a peer that sends an endless line would make the engine
+    // allocate until the machine runs out of memory.
+    let Some(hello_line) = read_frame_line(&mut reader).await? else {
         return Ok(ConnectionOutcome::Finished);
-    }
-    let hello: ClientFrame = serde_json::from_str(line.trim()).map_err(|e| AppError::Decode {
+    };
+    let hello: ClientFrame = serde_json::from_str(hello_line.trim()).map_err(|e| AppError::Decode {
         path: "<ipc>".into(),
         reason: e.to_string(),
     })?;
@@ -269,11 +272,10 @@ async fn handle_connection(
 
     // --- request loop ---
     loop {
-        line.clear();
-        if reader.read_line(&mut line).await.map_err(io_err)? == 0 {
+        let Some(frame_line) = read_frame_line(&mut reader).await? else {
             return Ok(ConnectionOutcome::Finished);
-        }
-        let trimmed = line.trim();
+        };
+        let trimmed = frame_line.trim();
         if trimmed.is_empty() {
             continue;
         }
