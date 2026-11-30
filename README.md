@@ -202,6 +202,15 @@ pnpm test:run
 > source image is **not committed**, so `pnpm tauri icon` cannot be re-run
 > from a fresh clone: bring your own source image to regenerate them.
 
+### Prerequisites
+
+- **Node.js** 22+
+- **Rust** 1.85+ (use `rustup`)
+- **pnpm** 10+
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`)
+- **Linux:** `webkit2gtk-4.1`, `libayatana-appindicator3-dev`, `librsvg2-dev`
+- **Windows:** WebView2 (preinstalled on Windows 11), Visual Studio Build Tools
+
 ## Release
 
 The version lives in **four** files, and `scripts/release.sh` is the only
@@ -248,14 +257,6 @@ publishes them as a GitHub release. Signing is optional — without the
 Apple secrets the bundle is unsigned, which is what a local `make release`
 produces. The secrets it wants are listed at the top of the workflow.
 
-### Prerequisites
-
-- **Node.js** 22+
-- **Rust** 1.85+ (use `rustup`)
-- **pnpm** 10+
-- **macOS:** Xcode Command Line Tools (`xcode-select --install`)
-- **Linux:** `webkit2gtk-4.1`, `libayatana-appindicator3-dev`, `librsvg2-dev`
-- **Windows:** WebView2 (preinstalled on Windows 11), Visual Studio Build Tools
 
 ## Data locations
 
@@ -268,6 +269,11 @@ JSON files live in `app_data_dir`:
 | Windows | `%APPDATA%\top.lshgdut.janus-ssh\` |
 
 Files: `profiles.json`, `settings.json`, `managed_pids.json`, `backups/`.
+
+The Swift app (v0.3.1) used a **different** directory —
+`~/Library/Application Support/com.lshgdut.janus-ssh/` — because its bundle
+identifier was `com.lshgdut.janus-ssh`. See
+[Migration from the Swift app](#migration-from-the-swift-app).
 
 The engine's runtime state lives in `run/`: `engine.lock` (the ownership
 lock — one engine at a time), `engine.json` (the registration: the socket
@@ -309,19 +315,42 @@ is `gui.log` in the same directory.
 
 ## Migration from the Swift app
 
-**The on-disk format is NOT compatible with the legacy Swift v0.3.1 app.**
-The Swift app used camelCase keys (`sshHostAlias`, `launchAtLogin`,
-`profileID`, `theme: "system"`); this app uses snake_case
-(`ssh_host_alias`, `launch_at_login`, `profile_id`, `theme: "System"`).
-A `profiles.json` written by one app is rejected by the other.
+**The Swift app and this app do not share a data directory, and they do not
+share a file format.**
 
-What *is* shared is the location — both apps read
-`~/Library/Application Support/top.lshgdut.janus-ssh/` (macOS) — and the
-file names (`profiles.json`, `settings.json`, `managed_pids.json`).
+The directories differ because the bundle identifier changed: the Swift app
+was `com.lshgdut.janus-ssh`, this one is `top.lshgdut.janus-ssh` (Tauri's
+reverse-domain convention).
 
-To migrate, run the legacy app once, export the profiles you care about, and
-re-create them here. Making the two formats interoperable is tracked as a
-follow-up (see `docs/known-issues.md`).
+| | Swift app (v0.3.1) | This app (v0.4.0) |
+|---|---|---|
+| macOS data dir | `~/Library/Application Support/com.lshgdut.janus-ssh/` | `~/Library/Application Support/top.lshgdut.janus-ssh/` |
+| key style | camelCase (`sshHostAlias`, `launchAtLogin`, `theme: "system"`) | snake_case (`ssh_host_alias`, `launch_at_login`, `theme: "System"`) |
+
+So the old file is never read by this app — and never overwritten by it
+either. **Nothing is lost:** the Swift app's files are still sitting in the
+old directory.
+
+To bring them over:
+
+```bash
+make migrate-swift                      # dry run — prints what would move
+make migrate-swift MIGRATE_ARGS=--apply # write it
+```
+
+That converts `profiles.json` and `settings.json` into the new format and
+writes them into this app's directory (the old files are backed up first,
+and the old directory is never touched). The `theme` value needs a manual
+look: `"system"` becomes `"System"` — the Rust enum serializes as a bare
+PascalCase string.
+
+**Restart the app afterwards.** The engine reads the profiles into memory
+once, at startup — an app that was already running when the migration
+landed still holds the old list, and a change made through it would write
+that list back over the migrated file.
+
+Making the two formats interoperable — so the apps could share one
+directory — is tracked as a follow-up (see `docs/known-issues.md`).
 
 ## License
 

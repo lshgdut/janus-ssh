@@ -142,8 +142,9 @@ Verify these before assuming a command works — several are pre-existing, not c
 - **The on-disk format is still not interchangeable with the Swift v0.3.1 app.** The
   Swift app used camelCase keys (`sshHostAlias`, `launchAtLogin`, `profileID`,
   `theme: "system"`); this app uses snake_case (`ssh_host_alias`,
-  `launch_at_login`, `profile_id`, `theme: "System"`). Same directory, same file
-  names, incompatible content. Tracked in `docs/known-issues.md`.
+  `launch_at_login`, `profile_id`, `theme: "System"`). Different directory,
+  same file names, incompatible content — `make migrate-swift` converts them.
+  Tracked in `docs/known-issues.md`.
 - **`ManagedPIDService::sweep_orphans` has an inverted condition** — it kills PIDs that
   are *not* alive, so orphaned ssh processes are never cleaned up. Pre-existing; not
   touched by the CLI work.
@@ -160,6 +161,7 @@ The full list — with what each one costs and how to work around it — is
 ## Repo notes
 
 - `docs/superpowers/` (plans + specs) and `.superpowers/` (SDD task briefs, reports, `progress.md` ledger) are **gitignored** local scratch — useful context on this machine, but never committed.
-- The JSON store shares the **directory and the file names** with the Swift v0.3.1 app (same `app_data_dir` — `~/Library/Application Support/top.lshgdut.janus-ssh/` on macOS; same `profiles.json` / `settings.json` / `managed_pids.json`) but **not the content**: the Swift app wrote camelCase keys, this app writes snake_case, so the two cannot read each other's files. `profiles.json` is wrapped in `ProfileEnvelope { version, updated_at, profiles }` (`schema_version.rs`); `settings.json` and `managed_pids.json` are stored plain.
+- The JSON store does **not** share a directory with the Swift v0.3.1 app: that app's bundle identifier was `com.lshgdut.janus-ssh`, this one's is `top.lshgdut.janus-ssh`, so the Swift app's files live in `~/Library/Application Support/com.lshgdut.janus-ssh/` and this app's in `~/Library/Application Support/top.lshgdut.janus-ssh/`. The *file names* are the same (`profiles.json` / `settings.json` / `managed_pids.json`) but **not the content**: the Swift app wrote camelCase keys, this app writes snake_case, so the two cannot read each other's files. `scripts/migrate-from-swift.mjs` converts the old files into the new format (`make migrate-swift`). `profiles.json` is wrapped in `ProfileEnvelope { version, updated_at, profiles }` (`schema_version.rs`); `settings.json` and `managed_pids.json` are stored plain.
+- The engine reads the profiles into memory **once, at startup**. An app that is already running when a file changes underneath it holds the old list — and a change made through it writes that list back over the file. Restart it after a migration.
 - The current branch is `feat/v0.4.0-tauri-rewrite`; `main` is the pre-rewrite line.
 - Build artifacts (`dist/`, `src-tauri/target/`) are gitignored.

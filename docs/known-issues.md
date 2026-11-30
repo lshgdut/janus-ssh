@@ -16,13 +16,20 @@ Each entry says what it is, what it costs, and what to do about it.
 uses snake_case (`ssh_host_alias`, `launch_at_login`, `profile_id`,
 `theme: "System"`).
 
-The **directory** and the **file names** are shared — both apps use
-`~/Library/Application Support/top.lshgdut.janus-ssh/` on macOS and write
-`profiles.json`, `settings.json` and `managed_pids.json` — but the
-**content** is not. A `profiles.json` written by one app is *rejected* by
-the other: `Profile` requires `ssh_host_alias`, and a camelCase file has
-`sshHostAlias` instead, so the load fails with a decode error.
-`settings.json` fails the same way (`launch_at_login` is missing, and
+**The directories are not shared either** — that is the half that is easy to
+miss. The Swift app's bundle identifier was `com.lshgdut.janus-ssh`, this
+one's is `top.lshgdut.janus-ssh`, so on macOS:
+
+| | directory |
+|---|---|
+| Swift app | `~/Library/Application Support/com.lshgdut.janus-ssh/` |
+| this app | `~/Library/Application Support/top.lshgdut.janus-ssh/` |
+
+The **file names** are the same (`profiles.json`, `settings.json`,
+`managed_pids.json`) but the **content** is not. A `profiles.json` written by
+one app is *rejected* by the other: `Profile` requires `ssh_host_alias`, and
+a camelCase file has `sshHostAlias` instead, so the load fails with a decode
+error. `settings.json` fails the same way (`launch_at_login` is missing, and
 `"system"` is not a `Theme` — the variants are `"System"`, `"Light"`,
 `"Dark"`).
 
@@ -35,14 +42,23 @@ unknown `updatedAt` — so the timestamp is lost, not the file. What actually
 fails is the nested `Profile` — it requires `ssh_host_alias`, and the Swift
 file has `sshHostAlias` instead.
 
-**Impact.** A user cannot switch between the two apps without recreating
-their profiles. The README used to claim the opposite — corrected in the
-CLI work.
+**Impact.** A user cannot switch between the two apps without converting
+their profiles. The README used to claim the opposite — that the location
+was shared — corrected in the CLI work and again when the migration script
+landed. The practical symptom is "my profiles are gone": they are not, they
+are in the *other* directory, and the app has never looked there.
 
-**Workaround.** Re-create the profiles (`janus-ssh profile add …`, or the
-GUI). Nothing overwrites the old file — the new app fails to *read* it and
-leaves it where it is. To keep both apps side by side, give one of them a
-different `JANUS_DATA_DIR`.
+**Workaround.** `make migrate-swift` (dry run) and
+`make migrate-swift MIGRATE_ARGS=--apply` (write it) —
+`scripts/migrate-from-swift.mjs` converts the old `profiles.json` and
+`settings.json` into the new format and writes them into this app's
+directory, backing up what was there. The old directory is never touched.
+**Restart the app afterwards**: the engine reads the profiles into memory
+once, at startup, so an app that was already running holds the old list —
+and a change made through it writes that list back over the migrated file.
+
+To keep both apps side by side, give one of them a different
+`JANUS_DATA_DIR`.
 
 **Possible fix.** Add `#[serde(rename_all = "camelCase")]` to the domain
 types — the nested `Behavior` included — **and to `ProfileEnvelope` in
@@ -377,7 +393,6 @@ system ssh, even for a user whose ssh lives elsewhere.
 **Workaround.** `ssh -G <alias>` in a terminal prints what ssh would really
 use — the same source of truth, and it honours the user's own ssh
 configuration.
-
 
 ## 20. The tree was never formatted by rustfmt or prettier
 
