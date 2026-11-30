@@ -378,32 +378,3 @@ system ssh, even for a user whose ssh lives elsewhere.
 use — the same source of truth, and it honours the user's own ssh
 configuration.
 
-## 20. The `host list` test reads the developer's real `~/.ssh/config`
-
-**What it is.** `src-tauri/tests/cli_host.rs` runs `janus-ssh host list`
-against the **real** home directory: it never points `HOME` at a temporary
-directory first, so the test reads the SSH config of the machine it runs
-on. Its sibling `src-tauri/tests/cli_host_config.rs` does it the other way
-round — it puts `HOME` in a temp directory (in its own test binary, so the
-process-wide `HOME` cannot leak into the tests running beside it) and
-asserts both error branches deterministically.
-
-Two assertions in `cli_host.rs` also **branch on what the machine has**:
-with a config the answer is `SshHostUnknown`, without one it is
-`SshConfigMissing`. The test accepts either — so on a machine with a
-config the "no config at all" branch never runs, and on a CI runner the
-other one never does.
-
-**Impact.** The test is not hermetic. Its assertions do not depend on the
-*content* of the config (they are about the shape of the output), but it
-reads a file the test does not own, and each of the two error branches is
-only half covered. `cli_host_config.rs` already covers both branches; what
-is missing there is the **table** format that `cli_host.rs` checks.
-
-**Possible fix.** Give `cli_host.rs` its own temporary `HOME`, the way
-`cli_host_config.rs` does: build a temp home with a `.ssh/config` in it,
-run the command with `HOME` pointing there, and restore `HOME` afterwards.
-Because `HOME` is process-wide, the tests in that file have to take the
-same lock `cli_host_config.rs` takes — the file is already its own test
-binary, so it cannot disturb the other one.
-
