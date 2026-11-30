@@ -1,13 +1,23 @@
 {
-  "nav": { "profiles": "配置文件", "hosts": "SSH 主机", "settings": "设置" },
+  "nav": {
+    "profiles": "配置文件",
+    "hosts": "SSH 主机",
+    "settings": "设置"
+  },
   "common": {
-    "start": "启动", "stop": "停止", "loading": "加载中…",
-    "error": "错误", "dismiss": "关闭"
+    "start": "启动",
+    "stop": "停止",
+    "loading": "加载中…",
+    "error": "错误",
+    "dismiss": "关闭",
+    "cancel": "取消"
   },
   "profiles": {
-    "title": "配置文件", "new": "新建配置文件",
+    "title": "配置文件",
+    "new": "新建配置文件",
     "empty": "暂无配置。点击 \"新建配置文件\" 来创建。",
-    "start": "启动", "stop": "停止",
+    "start": "启动",
+    "stop": "停止",
     "created": "已创建配置 \"{{name}}\"",
     "updated": "已更新配置 \"{{name}}\"",
     "deleted": "已删除配置",
@@ -21,14 +31,72 @@
     "duplicateFailed": "复制配置失败 — {{error}}",
     "startFailed": "启动 \"{{name}}\" 失败 — {{error}}",
     "stopFailed": "停止 \"{{name}}\" 失败 — {{error}}",
-    "stopAllFailed": "停止所有配置失败 — {{error}}"
+    "stopAllFailed": "停止所有配置失败 — {{error}}",
+    "edit": "编辑配置",
+    "name": "名称",
+    "host": "SSH 主机",
+    "forwards": "端口转发",
+    "addForward": "添加转发",
+    "removeForward": "删除转发",
+    "noForwards": "还没有端口转发。",
+    "localHost": "本地地址",
+    "localPort": "本地端口",
+    "remoteHost": "远端地址",
+    "remotePort": "远端端口",
+    "label": "标签",
+    "enabled": "启用",
+    "autoReconnect": "自动重连",
+    "autoStart": "随应用启动",
+    "save": "保存",
+    "editAction": "编辑",
+    "duplicateAction": "复制",
+    "deleteAction": "删除",
+    "deleteConfirm": "删除这个配置？",
+    "deleteYes": "删除",
+    "deleteNo": "取消",
+    "hostPlaceholder": "主机别名",
+    "noHosts": "~/.ssh/config 里没有主机"
   },
-  "hosts": { "title": "SSH 主机", "placeholder": "即将推出 — T7" },
+  "hosts": {
+    "title": "SSH 主机",
+    "placeholder": "即将推出 — T7"
+  },
   "settings": {
-    "title": "设置", "theme": "主题", "language": "语言",
-    "systemTheme": "跟随系统", "light": "浅色", "dark": "深色",
-    "english": "English", "chinese": "中文",
+    "title": "设置",
+    "general": "通用",
+    "ssh": "SSH",
+    "tunnel": "隧道",
+    "appearance": "外观",
+    "launchAtLogin": "开机启动",
+    "showMenuBarIcon": "显示菜单栏图标",
+    "quitOnWindowClose": "关闭窗口时退出",
+    "sshConfigPath": "SSH 配置路径",
+    "resolveIncludes": "解析 Include 指令",
+    "defaultAutoReconnect": "默认自动重连",
+    "defaultPortConflictCheck": "检查端口冲突",
+    "exitOnForwardFailure": "转发失败时退出",
+    "backoffInitialDelay": "初始重试延迟（毫秒）",
+    "backoffMultiplier": "重试延迟倍数",
+    "backoffMaxDelay": "最大重试延迟（毫秒）",
+    "backoffMaxAttempts": "最大重试次数（留空 = 不限）",
+    "theme": "主题",
+    "language": "语言",
+    "systemTheme": "跟随系统",
+    "light": "浅色",
+    "dark": "深色",
+    "english": "English",
+    "chinese": "中文",
     "saved": "设置已保存",
     "saveFailed": "保存设置失败 — {{error}}"
+  },
+  "tunnel": {
+    "state": {
+      "Stopped": "已停止",
+      "Starting": "启动中…",
+      "Running": "运行中",
+      "Reconnecting": "重连中…",
+      "Stopping": "停止中…",
+      "Error": "错误"
+    }
   }
 }

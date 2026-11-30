@@ -40,9 +40,85 @@ describe("ProfileRow", () => {
   it("emits onStop with id when Stop clicked", async () => {
     const onStop = vi.fn();
     render(
-      wrap(<ProfileRow profile={profile} onStart={() => {}} onStop={onStop} />)
+      wrap(
+        <ProfileRow
+          profile={profile}
+          state="Running"
+          onStart={() => {}}
+          onStop={onStop}
+        />
+      )
     );
     await userEvent.click(screen.getByRole("button", { name: /stop/i }));
     expect(onStop).toHaveBeenCalledWith(profile.id);
+  });
+
+  it("shows Stopped for a profile the engine has never started", () => {
+    render(
+      wrap(<ProfileRow profile={profile} onStart={() => {}} onStop={() => {}} />)
+    );
+    expect(screen.getByTestId(`profile-state-${profile.id}`)).toHaveTextContent(
+      "Stopped"
+    );
+  });
+
+  it("shows the state the engine reports", () => {
+    render(
+      wrap(
+        <ProfileRow
+          profile={profile}
+          state="Running"
+          onStart={() => {}}
+          onStop={() => {}}
+        />
+      )
+    );
+    expect(screen.getByTestId(`profile-state-${profile.id}`)).toHaveTextContent(
+      "Running"
+    );
+  });
+
+  it("disables Start while the tunnel is running", () => {
+    render(
+      wrap(
+        <ProfileRow
+          profile={profile}
+          state="Running"
+          onStart={() => {}}
+          onStop={() => {}}
+        />
+      )
+    );
+    expect(screen.getByRole("button", { name: /start/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /stop/i })).toBeEnabled();
+  });
+
+  it("disables Stop while the tunnel is stopped", () => {
+    render(
+      wrap(
+        <ProfileRow
+          profile={profile}
+          state="Stopped"
+          onStart={() => {}}
+          onStop={() => {}}
+        />
+      )
+    );
+    expect(screen.getByRole("button", { name: /stop/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /start/i })).toBeEnabled();
+  });
+
+  it("keeps Stop enabled in the Error state — the ssh may still be alive", () => {
+    render(
+      wrap(
+        <ProfileRow
+          profile={profile}
+          state="Error"
+          onStart={() => {}}
+          onStop={() => {}}
+        />
+      )
+    );
+    expect(screen.getByRole("button", { name: /stop/i })).toBeEnabled();
   });
 });

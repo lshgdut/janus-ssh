@@ -48,6 +48,63 @@ describe("SettingsView", () => {
     expect((themeSelect as HTMLSelectElement).value).toBe("System");
   });
 
+  it("renders the settings the Swift app had — the toggles and the fields", async () => {
+    vi.mocked(useSettings).mockReturnValue({
+      data: settings, isLoading: false, isError: false, error: null,
+    } as unknown as ReturnType<typeof useSettings>);
+    vi.mocked(useUpdateSettings).mockReturnValue({ mutate: vi.fn() } as unknown as ReturnType<typeof useUpdateSettings>);
+
+    render(wrap(<SettingsView />));
+    expect(await screen.findByLabelText(/launch at login/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/menu bar icon/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/quit on window close/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/ssh config path/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/include directives/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/auto-reconnect by default/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/port conflicts/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/forward fails/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/initial retry delay/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/retry delay multiplier/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/maximum retry delay/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/maximum retry attempts/i)).toBeInTheDocument();
+  });
+
+  it("writes the whole general section when a toggle changes", async () => {
+    const mutate = vi.fn();
+    vi.mocked(useSettings).mockReturnValue({
+      data: settings, isLoading: false, isError: false, error: null,
+    } as unknown as ReturnType<typeof useSettings>);
+    vi.mocked(useUpdateSettings).mockReturnValue({ mutate } as unknown as ReturnType<typeof useUpdateSettings>);
+
+    render(wrap(<SettingsView />));
+    const toggle = await screen.findByLabelText(/launch at login/i);
+    await userEvent.click(toggle);
+    expect(mutate).toHaveBeenCalledWith({
+      general: expect.objectContaining({ launch_at_login: true }),
+    });
+  });
+
+  it("writes the whole backoff policy when a number changes", async () => {
+    const mutate = vi.fn();
+    vi.mocked(useSettings).mockReturnValue({
+      data: settings, isLoading: false, isError: false, error: null,
+    } as unknown as ReturnType<typeof useSettings>);
+    vi.mocked(useUpdateSettings).mockReturnValue({ mutate } as unknown as ReturnType<typeof useUpdateSettings>);
+
+    render(wrap(<SettingsView />));
+    const field = await screen.findByLabelText(/initial retry delay/i);
+    await userEvent.clear(field);
+    await userEvent.type(field, "500");
+    // The field commits on blur — one write, not one per keystroke.
+    await userEvent.tab();
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutate).toHaveBeenCalledWith({
+      tunnel: expect.objectContaining({
+        backoff_policy: expect.objectContaining({ initial_delay_ms: 500 }),
+      }),
+    });
+  });
+
   it("calls useUpdateSettings.mutate with PATCH shape on theme change", async () => {
     const mutate = vi.fn();
     vi.mocked(useSettings).mockReturnValue({

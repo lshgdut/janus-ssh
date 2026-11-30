@@ -1,13 +1,23 @@
 {
-  "nav": { "profiles": "Profiles", "hosts": "SSH Hosts", "settings": "Settings" },
+  "nav": {
+    "profiles": "Profiles",
+    "hosts": "SSH Hosts",
+    "settings": "Settings"
+  },
   "common": {
-    "start": "Start", "stop": "Stop", "loading": "Loading…",
-    "error": "Error", "dismiss": "Dismiss"
+    "start": "Start",
+    "stop": "Stop",
+    "loading": "Loading…",
+    "error": "Error",
+    "dismiss": "Dismiss",
+    "cancel": "Cancel"
   },
   "profiles": {
-    "title": "Profiles", "new": "New Profile",
+    "title": "Profiles",
+    "new": "New Profile",
     "empty": "No profiles yet. Click \"New Profile\" to create one.",
-    "start": "Start", "stop": "Stop",
+    "start": "Start",
+    "stop": "Stop",
     "created": "Profile \"{{name}}\" created",
     "updated": "Profile \"{{name}}\" updated",
     "deleted": "Profile deleted",
@@ -21,14 +31,72 @@
     "duplicateFailed": "Failed to duplicate profile — {{error}}",
     "startFailed": "Failed to start \"{{name}}\" — {{error}}",
     "stopFailed": "Failed to stop \"{{name}}\" — {{error}}",
-    "stopAllFailed": "Failed to stop all profiles — {{error}}"
+    "stopAllFailed": "Failed to stop all profiles — {{error}}",
+    "edit": "Edit profile",
+    "name": "Name",
+    "host": "SSH host",
+    "forwards": "Port forwards",
+    "addForward": "Add forward",
+    "removeForward": "Remove forward",
+    "noForwards": "No port forwards yet.",
+    "localHost": "Local host",
+    "localPort": "Local port",
+    "remoteHost": "Remote host",
+    "remotePort": "Remote port",
+    "label": "Label",
+    "enabled": "Enabled",
+    "autoReconnect": "Auto-reconnect",
+    "autoStart": "Start with the app",
+    "save": "Save",
+    "editAction": "Edit",
+    "duplicateAction": "Duplicate",
+    "deleteAction": "Delete",
+    "deleteConfirm": "Delete this profile?",
+    "deleteYes": "Delete",
+    "deleteNo": "Cancel",
+    "hostPlaceholder": "host alias",
+    "noHosts": "No hosts in ~/.ssh/config"
   },
-  "hosts": { "title": "SSH Hosts", "placeholder": "Coming soon — T7" },
+  "hosts": {
+    "title": "SSH Hosts",
+    "placeholder": "Coming soon — T7"
+  },
   "settings": {
-    "title": "Settings", "theme": "Theme", "language": "Language",
-    "systemTheme": "System", "light": "Light", "dark": "Dark",
-    "english": "English", "chinese": "中文",
+    "title": "Settings",
+    "general": "General",
+    "ssh": "SSH",
+    "tunnel": "Tunnels",
+    "appearance": "Appearance",
+    "launchAtLogin": "Launch at Login",
+    "showMenuBarIcon": "Show Menu Bar Icon",
+    "quitOnWindowClose": "Quit on Window Close",
+    "sshConfigPath": "SSH config path",
+    "resolveIncludes": "Follow Include directives",
+    "defaultAutoReconnect": "Auto-reconnect by default",
+    "defaultPortConflictCheck": "Check port conflicts",
+    "exitOnForwardFailure": "Exit when a forward fails",
+    "backoffInitialDelay": "Initial retry delay (ms)",
+    "backoffMultiplier": "Retry delay multiplier",
+    "backoffMaxDelay": "Maximum retry delay (ms)",
+    "backoffMaxAttempts": "Maximum retry attempts (empty = unlimited)",
+    "theme": "Theme",
+    "language": "Language",
+    "systemTheme": "System",
+    "light": "Light",
+    "dark": "Dark",
+    "english": "English",
+    "chinese": "中文",
     "saved": "Settings saved",
     "saveFailed": "Failed to save settings — {{error}}"
+  },
+  "tunnel": {
+    "state": {
+      "Stopped": "Stopped",
+      "Starting": "Starting…",
+      "Running": "Running",
+      "Reconnecting": "Reconnecting…",
+      "Stopping": "Stopping…",
+      "Error": "Error"
+    }
   }
 }

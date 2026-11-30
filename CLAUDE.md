@@ -137,7 +137,6 @@ Conventions worth knowing:
   `start_tunnel` `` — and the frontend test suite cannot catch it, because
   the tests mock `invoke` and only assert the shape they were written with.
 - Test files live next to their source as `*.test.ts` / `*.test.tsx`. API tests mock the IPC boundary with `vi.hoisted` + `vi.mock("@tauri-apps/api/core", …)`.
-- The `SettingsView` language `<select>` has both `value` and `defaultValue` — a known React warning, logged and deferred.
 
 ## Known broken state
 

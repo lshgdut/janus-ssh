@@ -1,6 +1,133 @@
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSettings, useUpdateSettings } from "@/lib/query/settings";
-import type { Theme } from "@/lib/schemas";
+import { writeLanguage } from "@/lib/language";
+import type { AppSettings, Theme } from "@/lib/schemas";
+
+/** A labelled checkbox. */
+function Toggle({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <label className="flex items-center gap-2 text-sm cursor-pointer">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span>{label}</span>
+    </label>
+  );
+}
+
+/** A labelled number field. `null` means "empty" — the backoff's attempt
+ *  limit uses it for "unlimited".
+ *
+ *  The field keeps its own draft and commits on blur: a controlled input
+ *  bound to the settings would write on every keystroke — three writes
+ *  for "500", and the last one is the only one that matters. */
+function NumberField({
+  id,
+  label,
+  value,
+  step,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: number | null;
+  step?: string;
+  onChange: (value: number | null) => void;
+}) {
+  const [draft, setDraft] = useState(value === null ? "" : String(value));
+
+  // The server is the truth when it changes under us (the settings were
+  // reloaded, or another writer changed them).
+  useEffect(() => {
+    setDraft(value === null ? "" : String(value));
+  }, [value]);
+
+  const commit = () => {
+    const next = draft.trim() === "" ? null : Number(draft);
+    onChange(next);
+  };
+
+  return (
+    <div>
+      <label htmlFor={id} className="block text-sm font-medium mb-1">
+        {label}
+      </label>
+      <input
+        id={id}
+        type="number"
+        step={step}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        className="border border-border rounded px-3 py-2 bg-background w-40"
+      />
+    </div>
+  );
+}
+
+/** A labelled text field that commits on blur — same reasoning as the
+ *  number field: a write per keystroke is a write per keystroke. */
+function TextField({
+  id,
+  label,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
+
+  return (
+    <div>
+      <label htmlFor={id} className="block text-sm font-medium mb-1">
+        {label}
+      </label>
+      <input
+        id={id}
+        type="text"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => onChange(draft)}
+        className="border border-border rounded px-3 py-2 bg-background w-80"
+      />
+    </div>
+  );
+}
+
+function Section({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="space-y-3">
+      <h3 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
+        {title}
+      </h3>
+      {children}
+    </section>
+  );
+}
 
 export function SettingsView() {
   const { t, i18n } = useTranslation();
@@ -18,45 +145,147 @@ export function SettingsView() {
     );
   }
 
+  const patchGeneral = (patch: Partial<AppSettings["general"]>) =>
+    updateSettings.mutate({ general: { ...data.general, ...patch } });
+  const patchSsh = (patch: Partial<AppSettings["ssh"]>) =>
+    updateSettings.mutate({ ssh: { ...data.ssh, ...patch } });
+  const patchTunnel = (patch: Partial<AppSettings["tunnel"]>) =>
+    updateSettings.mutate({ tunnel: { ...data.tunnel, ...patch } });
+  const patchBackoff = (patch: Partial<AppSettings["tunnel"]["backoff_policy"]>) =>
+    updateSettings.mutate({
+      tunnel: {
+        ...data.tunnel,
+        backoff_policy: { ...data.tunnel.backoff_policy, ...patch },
+      },
+    });
+
   return (
     <div className="p-6 space-y-6">
       <h2 className="text-2xl font-semibold">{t("settings.title")}</h2>
 
-      <div>
-        <label htmlFor="theme" className="block text-sm font-medium mb-1">
-          {t("settings.theme")}
-        </label>
-        <select
-          id="theme"
-          value={data.general.theme}
-          onChange={(e) =>
-            updateSettings.mutate({
-              general: { ...data.general, theme: e.target.value as Theme },
-            })
-          }
-          className="border border-border rounded px-3 py-2 bg-background"
-        >
-          <option value="System">{t("settings.systemTheme")}</option>
-          <option value="Light">{t("settings.light")}</option>
-          <option value="Dark">{t("settings.dark")}</option>
-        </select>
-      </div>
+      <Section title={t("settings.general")}>
+        <Toggle
+          label={t("settings.launchAtLogin")}
+          checked={data.general.launch_at_login}
+          onChange={(v) => patchGeneral({ launch_at_login: v })}
+        />
+        <Toggle
+          label={t("settings.showMenuBarIcon")}
+          checked={data.general.show_menu_bar_icon}
+          onChange={(v) => patchGeneral({ show_menu_bar_icon: v })}
+        />
+        <Toggle
+          label={t("settings.quitOnWindowClose")}
+          checked={data.general.quit_on_window_close}
+          onChange={(v) => patchGeneral({ quit_on_window_close: v })}
+        />
+      </Section>
 
-      <div>
-        <label htmlFor="lang" className="block text-sm font-medium mb-1">
-          {t("settings.language")}
-        </label>
-        <select
-          id="lang"
-          value={i18n.language}
-          onChange={(e) => i18n.changeLanguage(e.target.value)}
-          defaultValue="en"
-          className="border border-border rounded px-3 py-2 bg-background"
-        >
-          <option value="en">{t("settings.english")}</option>
-          <option value="zh">{t("settings.chinese")}</option>
-        </select>
-      </div>
+      <Section title={t("settings.ssh")}>
+        <div>
+          <TextField
+            id="ssh-config-path"
+            label={t("settings.sshConfigPath")}
+            value={data.ssh.config_path}
+            onChange={(v) => patchSsh({ config_path: v })}
+          />
+        </div>
+        <Toggle
+          label={t("settings.resolveIncludes")}
+          checked={data.ssh.resolve_includes}
+          onChange={(v) => patchSsh({ resolve_includes: v })}
+        />
+      </Section>
+
+      <Section title={t("settings.tunnel")}>
+        <Toggle
+          label={t("settings.defaultAutoReconnect")}
+          checked={data.tunnel.default_auto_reconnect}
+          onChange={(v) => patchTunnel({ default_auto_reconnect: v })}
+        />
+        <Toggle
+          label={t("settings.defaultPortConflictCheck")}
+          checked={data.tunnel.default_port_conflict_check}
+          onChange={(v) => patchTunnel({ default_port_conflict_check: v })}
+        />
+        <Toggle
+          label={t("settings.exitOnForwardFailure")}
+          checked={data.tunnel.exit_on_forward_failure}
+          onChange={(v) => patchTunnel({ exit_on_forward_failure: v })}
+        />
+        <NumberField
+          id="backoff-initial-delay"
+          label={t("settings.backoffInitialDelay")}
+          value={data.tunnel.backoff_policy.initial_delay_ms}
+          onChange={(v) => patchBackoff({ initial_delay_ms: v ?? 0 })}
+        />
+        <NumberField
+          id="backoff-multiplier"
+          label={t("settings.backoffMultiplier")}
+          step="0.1"
+          value={data.tunnel.backoff_policy.multiplier}
+          onChange={(v) => patchBackoff({ multiplier: v ?? 1 })}
+        />
+        <NumberField
+          id="backoff-max-delay"
+          label={t("settings.backoffMaxDelay")}
+          value={data.tunnel.backoff_policy.max_delay_ms}
+          onChange={(v) => patchBackoff({ max_delay_ms: v ?? 0 })}
+        />
+        <NumberField
+          id="backoff-max-attempts"
+          label={t("settings.backoffMaxAttempts")}
+          value={data.tunnel.backoff_policy.max_attempts}
+          onChange={(v) => patchBackoff({ max_attempts: v })}
+        />
+      </Section>
+
+      <Section title={t("settings.appearance")}>
+        <div>
+          <label
+            htmlFor="theme"
+            className="block text-sm font-medium mb-1"
+          >
+            {t("settings.theme")}
+          </label>
+          <select
+            id="theme"
+            value={data.general.theme}
+            onChange={(e) =>
+              patchGeneral({ theme: e.target.value as Theme })
+            }
+            className="border border-border rounded px-3 py-2 bg-background"
+          >
+            <option value="System">{t("settings.systemTheme")}</option>
+            <option value="Light">{t("settings.light")}</option>
+            <option value="Dark">{t("settings.dark")}</option>
+          </select>
+        </div>
+
+        <div>
+          <label htmlFor="lang" className="block text-sm font-medium mb-1">
+            {t("settings.language")}
+          </label>
+          <select
+            id="lang"
+            // Controlled — `i18n.language` is the single source of truth.
+            // It used to carry a `defaultValue` as well, which React warns
+            // about ("must be either controlled or uncontrolled").
+            value={i18n.language}
+            onChange={(e) => {
+              // The language is not in settings.json — it is an i18next
+              // concern, so it lives in the webview's storage (see
+              // src/lib/language.ts). Without the write it reset to
+              // English on every launch.
+              writeLanguage(e.target.value);
+              void i18n.changeLanguage(e.target.value);
+            }}
+            className="border border-border rounded px-3 py-2 bg-background"
+          >
+            <option value="en">{t("settings.english")}</option>
+            <option value="zh">{t("settings.chinese")}</option>
+          </select>        </div>
+      </Section>
     </div>
   );
 }
