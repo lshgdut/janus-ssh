@@ -176,11 +176,17 @@ verifying 1.85 would need a CI job pinned to that toolchain — not set up.
 
 ## 11. `useTunnels` has no callers
 
-**What it is.** `src/lib/query/tunnels.ts` exports the query hooks for the
-tunnel list; nothing outside its own test uses them yet. The
-`refetchInterval` is therefore lazy — no view polls.
+**What it is.** `useTunnels` in `src/lib/query/tunnels.ts` is the query hook
+for the tunnel list; it polls every two seconds (`refetchInterval: 2000`).
+Nothing uses it. (`useStartTunnel` and `useStopTunnel` are used by
+`ProfileListView` — it is the list hook and `useStopAllTunnels` that have no
+caller.)
 
-**Impact.** The GUI has no tunnel view. The CLI does the same job today.
+**Impact.** The GUI has no tunnel view: nothing polls the tunnel state, and
+"stop everything" has no button. The profile list starts and stops tunnels
+one at a time.
+
+**Workaround.** `janus-ssh tunnel status` prints the same information.
 
 ## 12. The `~/.ssh/config` parser is a subset of ssh
 
@@ -198,8 +204,11 @@ It does **not** implement:
 - pattern expansion — `Host *` sets options for every host, but the
   patterns are never expanded into host names.
 
-**Impact.** A config that leans on `Match` or on wildcards shows fewer
-hosts than ssh would resolve.
+**Impact.** A config that leans on `Match` loses the options those blocks
+set — the hosts are still listed, but with the wrong options. A config that
+names its hosts only by pattern (`Host *.internal`) lists no hosts in
+`janus-ssh host list`; the pattern still makes the alias acceptable to a
+profile, but there is nothing to pick from.
 
 **Workaround.** Point `JANUS_SSH_BIN` at a wrapper if the host list has to
 be complete.
@@ -262,8 +271,9 @@ ubuntu runner lacks), so those modules are only compiled by the macOS
 **Impact.** A change that breaks `commands/*` is caught by the macOS job,
 not by the rust job. Both jobs have to be watched.
 
-**Workaround.** `cargo check --all-targets` with the `gui` feature enabled
-on a machine that has the system libraries.
+**Workaround.** `cargo check --all-targets` on a machine that can build the
+Tauri dependency tree — macOS, or Linux with `libwebkit2gtk-4.1-dev`
+installed.
 
 ## 17. The CI log endpoints need authentication
 
@@ -291,3 +301,21 @@ ever added, the bundler may package the wrong one.
 
 **Not verified against the current Tauri CLI** — re-check before adding a
 second binary.
+
+## 19. `host resolve` is a stub, and `host test` ignores `JANUS_SSH_BIN`
+
+**What it is.** `SshConfigService::resolve_host` returns a fixed answer —
+the alias as the hostname, port 22, no user, no identity files — with a
+`TODO` in the code. It does not resolve the host against `~/.ssh/config`.
+
+`host test` is real (it runs ssh and measures the round trip), but it runs
+**`/usr/bin/ssh` hardcoded** — `JANUS_SSH_BIN` is not honoured there. (The
+tunnels themselves do honour it; only the host test does not.)
+
+**Impact.** `resolve_ssh_host` answers nothing useful, and the frontend's
+resolved-host panel would show the same. `host test` always tests with the
+system ssh, even for a user whose ssh lives elsewhere.
+
+**Workaround.** `ssh -G <alias>` in a terminal prints what ssh would really
+use — the same source of truth, and it honours the user's own ssh
+configuration.
