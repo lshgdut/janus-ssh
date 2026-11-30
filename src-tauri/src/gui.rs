@@ -17,6 +17,9 @@ use tracing_subscriber::layer::SubscriberExt;
 /// terminal has to show up in the open window (spec §9.3).
 const STATE_CHANGED_EVENT: &str = "janus:state-changed";
 
+/// The id of the menu bar icon.
+const TRAY_ID: &str = "main";
+
 /// Entry point for the GUI role — wires the Tauri shell around the engine.
 pub fn run() {
     // Logging.
@@ -155,6 +158,15 @@ pub fn run() {
             // instance, so both sides drive one engine.
             app.manage(services.clone());
 
+            // The menu bar icon follows `general.show_menu_bar_icon`.
+            // The icon itself was built before the app started (the setup
+            // hook runs on the event loop's first tick, after `build`),
+            // so it is already there — only the visibility is left.
+            tauri::async_runtime::block_on(apply_tray_visibility(
+                app.handle(),
+                &services,
+            ));
+
             // The CLI drives the same engine over local IPC. Tell the
             // frontend so the open window refreshes instead of showing
             // stale data.
@@ -190,10 +202,22 @@ pub fn run() {
             commands::resolve_ssh_host,
             commands::test_ssh_connection,
             commands::get_settings,
-            commands::update_settings,
+            // Not `commands::update_settings`: the shell has to know
+            // about one thing the command does not — the menu bar icon
+            // follows `general.show_menu_bar_icon`.
+            update_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the tauri application");
+
+    // The menu bar icon. Built here rather than from `tauri.conf.json`:
+    // the config's `app.trayIcon` creates an icon with no menu and no
+    // click handler — there was nothing to click, and the app icon used
+    // as a template image renders as a solid blob (a template image is a
+    // silhouette: only the alpha channel counts).
+    if let Err(e) = build_tray(&app) {
+        tracing::error!(error = %e, "the menu bar icon could not be created");
+    }
 
     app.run(move |app, event| {
         // `Exit` is the "the app is really going away" event.
@@ -214,6 +238,93 @@ pub fn run() {
             stop_the_tunnels(app);
         }
     });
+}
+
+/// The menu bar icon and its menu.
+///
+/// The icon is a **template image** — a black silhouette with an alpha
+/// channel, which macOS renders in the right colour for the menu bar it
+/// sits in. The app icon cannot be used for this: it is a coloured
+/// squircle, and as a template it would show up as a filled blob.
+///
+/// The menu is what makes the icon worth clicking: a left click opens it.
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::TrayIconBuilder;
+
+    let open = MenuItem::with_id(app, "open", "Open Janus SSH", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Janus SSH", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+
+    let tray = TrayIconBuilder::with_id(TRAY_ID)
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/tray-icon.png"
+        ))?)
+        .icon_as_template(true)
+        .menu(&menu)
+        .tooltip("Janus SSH")
+        // A left click opens the menu — the same as every other macOS
+        // menu bar app.
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+
+    // **The icon has to be kept alive.** `TrayIcon` is reference-counted
+    // and the menu bar entry goes away when the last handle is dropped —
+    // and `build()` hands back the only one.
+    app.manage(tray);
+
+    tracing::info!("the menu bar icon was created");
+    Ok(())
+}
+
+/// Bring the main window to the front.
+fn show_main_window(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// The menu bar icon follows `general.show_menu_bar_icon`.
+///
+/// The setting was there from the start and did nothing: the icon was
+/// always there, whatever the setting said.
+async fn apply_tray_visibility(app: &tauri::AppHandle, services: &ServicesContainer) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        tracing::warn!("the menu bar icon was not found");
+        return;
+    };
+    let visible = services.settings_service.read().await.get().await.general.show_menu_bar_icon;
+    if let Err(e) = tray.set_visible(visible) {
+        tracing::warn!(error = %e, "the menu bar icon's visibility could not be changed");
+    } else {
+        tracing::info!(visible, "the menu bar icon's visibility follows the setting");
+    }
+}
+
+/// `update_settings`, plus the one thing the shell has to know about.
+///
+/// The command itself is a thin wrapper over the service — this adds the
+/// menu bar icon's visibility, which is a shell concern and not the
+/// service's business.
+#[tauri::command]
+async fn update_settings(
+    state: tauri::State<'_, ServicesContainer>,
+    settings: crate::settings::AppSettings,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    commands::api::update_settings(state.inner(), settings)
+        .await
+        .map_err(|e| e.to_string())?;
+    apply_tray_visibility(&app, state.inner()).await;
+    Ok(())
 }
 
 /// Stop the tunnels on the way out.
@@ -259,9 +370,19 @@ async fn spawn_ipc_server(
     let run_dir = app_paths::run_dir();
 
     let on_mutated: Option<Box<dyn Fn(&str) + Send + Sync>> =
-        Some(Box::new(move |_method: &str| {
+        Some(Box::new(move |method: &str| {
             use tauri::Emitter;
             let _ = app_handle.emit(STATE_CHANGED_EVENT, ());
+            // The menu bar icon follows a setting — a change made in a
+            // terminal has to reach it too.
+            if method == ipc::method::UPDATE_SETTINGS {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = handle.try_state::<ServicesContainer>() {
+                        apply_tray_visibility(&handle, state.inner()).await;
+                    }
+                });
+            }
         }));
 
     // The engine lock is held, so nobody else can own the engine and the
