@@ -42,6 +42,7 @@ $(DIST)/index.html: $(FRONTEND_SOURCES)
 
 .PHONY: help doctor install dev dev-web run build build-web build-rust \
         test test-rust test-web test-watch coverage \
+        install-app \
         lint lint-web lint-rust check fmt fmt-check \
         ci ci-rust ci-web ci-app \
         version bump release tag changelog migrate-swift \
@@ -87,6 +88,18 @@ build-web: ## Build the frontend (tsc --noEmit && vite build)
 
 build-rust: $(DIST)/index.html ## Build the Rust binary in release mode
 	$(CARGO_IN) build --release
+
+install-app: build ## Install the built app into /Applications (macOS)
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "this target is macOS only"; exit 1; \
+	fi
+	@echo "==> Installing into /Applications..."
+	rm -rf "/Applications/Janus SSH.app"
+	ditto "$(TAURI_DIR)/target/release/bundle/macos/Janus SSH.app" "/Applications/Janus SSH.app"
+	@echo "✓ /Applications/Janus SSH.app"
+	@echo ""
+	@echo "The CLI is optional — /usr/local/bin is root-owned, so this needs sudo:"
+	@echo "  sudo ln -sf \"/Applications/Janus SSH.app/Contents/MacOS/janus-ssh\" /usr/local/bin/janus-ssh"
 
 ##@ Test
 

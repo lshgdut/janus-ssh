@@ -139,15 +139,17 @@ janus-ssh daemon status                    # is an engine running?
 - `--json` on any read command prints machine-readable output.
 - Exit codes: `0` success, `1` runtime error, `2` usage error.
 
-On macOS the binary lives inside the app bundle, and Tauri renames it to
-the product name — so the name in `Contents/MacOS/` is not `janus-ssh`.
-That is why the symlink below reads the real name out of the directory
-instead of guessing it:
+On macOS the CLI is the app's own binary — the one inside the bundle. It
+keeps the name it has in `Cargo.toml` (`janus-ssh`), **not** the product
+name ("Janus SSH"), so the symlink is:
 
 ```bash
-ln -s "/Applications/Janus SSH.app/Contents/MacOS/$(ls "/Applications/Janus SSH.app/Contents/MacOS/" | head -1)" \
+sudo ln -sf "/Applications/Janus SSH.app/Contents/MacOS/janus-ssh" \
       /usr/local/bin/janus-ssh
 ```
+
+`/usr/local/bin` is root-owned on macOS, hence the `sudo`. `make install-app`
+installs the app and prints this line for you.
 
 The CLI's limits — the ones that are still true today — are listed in
 [`docs/known-issues.md`](docs/known-issues.md).
@@ -210,6 +212,15 @@ pnpm test:run
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
 - **Linux:** `webkit2gtk-4.1`, `libayatana-appindicator3-dev`, `librsvg2-dev`
 - **Windows:** WebView2 (preinstalled on Windows 11), Visual Studio Build Tools
+
+## Install
+
+```bash
+make install-app    # build the release bundle and copy it into /Applications
+```
+
+It replaces `/Applications/Janus SSH.app` with the current build and prints
+the one-liner for the optional CLI symlink (see [CLI](#cli)).
 
 ## Release
 
