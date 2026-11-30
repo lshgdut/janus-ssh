@@ -30,13 +30,11 @@ cd src-tauri && cargo test --no-default-features   # Rust tests (what CI runs)
 cd src-tauri && cargo check --all-targets
 ```
 
-Rust 1.85+ and the Xcode CLT are needed for the Tauri commands. **The Rust
-toolchain is installed but is not on `PATH`** — every shell starts with
-`export PATH="$HOME/.cargo/bin:$PATH"`. The `gui` feature pulls in the whole
-Tauri dependency tree, so the headless test suite runs with
-`--no-default-features`; a `gui` build also needs `dist/` to exist (run
-`pnpm build` first), because `tauri::generate_context!` embeds the frontend
-assets.
+Rust 1.85+ and the Xcode CLT are needed for the Tauri commands. The `gui`
+feature pulls in the whole Tauri dependency tree, so the headless test suite
+runs with `--no-default-features`; a `gui` build also needs `dist/` to
+exist (run `pnpm build` first), because `tauri::generate_context!` embeds
+the frontend assets.
 
 CI (`.github/workflows/ci.yml`) has three jobs: `cargo test --locked
 --no-default-features` (ubuntu), `tsc --noEmit` + `pnpm build` (ubuntu), and
@@ -44,16 +42,24 @@ CI (`.github/workflows/ci.yml`) has three jobs: `cargo test --locked
 
 ## Architecture
 
-### Backend — three layers (`src-tauri/src/`)
+### Backend (`src-tauri/src/`)
+
+The service side is three layers; the CLI and the IPC layer sit beside them.
 
 ```
 commands/  →  services/  →  persistence/ (DAOs)
+cli/       →  ipc/       →  the same services
 ```
 
-- **`commands/`** — thin `#[tauri::command]` IPC handlers. They parse/validate UUIDs, call a service, and map `AppError → String` for transport. Every command must also be listed in `lib.rs`'s `generate_handler!` block. `commands/api.rs` holds the same bodies without the Tauri types, so the local IPC server can call them too — that is how the CLI reaches the engine.
+- **`commands/`** — thin `#[tauri::command]` IPC handlers. They parse/validate UUIDs, call a service, and map `AppError → String` for transport. Every command must also be listed in the `generate_handler!` block in `gui.rs` (`src/gui.rs:157`) — that is the block the app routes them through. `commands/api.rs` holds the same bodies without the Tauri types, so the local IPC server can call them too — that is how the CLI reaches the engine.
+- **`cli/`** — the clap command tree (`command.rs`) plus one module per subcommand (`profile.rs`, `tunnel.rs`, `settings.rs`, `host.rs`, `daemon.rs`). `owner.rs` decides who owns the data files; `engine_link.rs` finds a running engine or starts one.
+- **`ipc/`** — the local engine transport: a Unix socket plus a token (`client.rs`, `server.rs`, `endpoint.rs`, `lock.rs`).
+- **`engine.rs`** — `bootstrap()`: the one place the engine (DAOs + services + the shared process manager) is assembled.
+- **`gui.rs`** — the GUI role: the Tauri shell around the engine, the `generate_handler!` block, and the GUI's log subscriber.
 - **`services/`** — business logic and state. `ServicesContainer` is the aggregator: it owns the DAO traits, the service instances, and the shared `SshProcessManager`. Commands reach services via `State<'_, ServicesContainer>`.
 - **`persistence/`** — DAO traits (`ProfileDAO`, `SettingsDAO`, `ManagedPIDDAO`) over `AtomicJsonStore`, which does tmp-file + fsync + rename writes, rolling backups in `backups/`, and a per-path mutex.
 - **`ssh/`** — `SshCommandBuilder` assembles `/usr/bin/ssh -N -T -L …` argv; `SshProcessManager` spawns it via tokio and streams `SshEvent`s over an mpsc channel.
+- **`app_paths.rs`** — the data directory (`JANUS_DATA_DIR`), computed the same way for all three roles; **`logging.rs`** — the `daemon.log` / `gui.log` files; **`posix.rs`** — the hand-declared `kill` / `setsid` calls.
 - **`error.rs`** — one `AppError` enum (thiserror) for the whole backend; `domain.rs` holds the serde types; `settings.rs` holds `AppSettings`.
 
 State is held in `Arc<RwLock<…>>` / `Arc<Mutex<…>>`, not actors. `ProfileService` and `SettingsService` cache their data in memory and persist through the DAO on mutation; `SettingsService` has a diff-then-write guard so no-op updates never hit disk.
@@ -72,9 +78,15 @@ One binary, `janus-ssh`, dispatches on `argv[1]`:
 - **GUI** (no arguments) — the Tauri shell plus the engine.
 - **Headless daemon** (`serve`) — the engine and an IPC server, no shell.
   The CLI starts one on demand when a command needs a live engine.
-- **CLI** (every other subcommand) — a pure remote control. It drives the
-  engine over the local IPC (Unix socket + token); it never touches the
-  engine itself.
+- **CLI** (every other subcommand) — a remote control. It drives a running
+  engine over the local IPC (Unix socket + token) and never touches the
+  engine itself. **With no engine running it writes the data files
+  directly**: it takes the engine lock (`cli/owner.rs`, `Owner::Offline`),
+  and the configuration commands (`profile`, `settings`) then go through
+  the DAOs in this process. So a CLI command does not always need an
+  engine — `tunnel start` starts a headless daemon on demand, `tunnel stop`
+  reports "not running" when there is none, and `tunnel status` falls back
+  to the PID registry.
 
 `engine::bootstrap()` is where the engine is assembled, and it is the only
 thing the three roles share. **The CLI does not spawn ssh itself** — that
@@ -124,7 +136,7 @@ Verify these before assuming a command works — several are pre-existing, not c
   union. The CLI is unaffected (both ends are Rust); the GUI path is still broken.
 - **`pnpm test:run` currently exits 1 even though 78/78 tests pass** — an unhandled `AbortSignal` error is thrown asynchronously by react-router in `src/router.test.tsx`. Read the test summary, not just the exit code.
 - **`pnpm lint` is `tsc --noEmit`, not ESLint.** `eslint.config.js` is a placeholder that ignores every source file; no ESLint rules are actually applied.
-- **`gh` is not authenticated on this machine**, and the public GitHub API rate limit for anonymous requests is exhausted — CI step logs cannot be read from here. Verify locally instead.
+- **CI step logs need an authenticated `gh`** — without one the public GitHub API returns 403 for the log endpoints. Run and job conclusions are readable unauthenticated; step logs are not. Verify locally instead.
 
 The full list — with what each one costs and how to work around it — is
 `docs/known-issues.md`.
