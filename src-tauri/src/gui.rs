@@ -126,6 +126,28 @@ pub fn run() {
             let services = tauri::async_runtime::block_on(engine::bootstrap(&app_data_dir))
                 .expect("failed to bootstrap services");
 
+            // **The orphan sweep.** The app may have crashed the last time
+            // it ran: its ssh children are still alive and still holding
+            // the local ports the tunnels were given. The GUI owns the
+            // engine — it has held the engine lock since before the
+            // window existed — so every live entry in the registry
+            // belongs to a previous session and is an orphan by
+            // definition. They are taken down here (spec §7.2, risk R7).
+            //
+            // **The sweep is not a reason to refuse to start.** A sweep
+            // that failed leaves the registry as it is; the engine still
+            // works.
+            match tauri::async_runtime::block_on(engine::reap_live_orphans(&services)) {
+                Ok(killed) => {
+                    if killed > 0 {
+                        tracing::info!(killed, "the orphaned ssh processes were taken down");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the orphaned ssh processes could not be taken down");
+                }
+            }
+
             // The commands reach the services through `State<ServicesContainer>`,
             // so it is the *value* that gets managed — Tauri matches managed
             // state by type. The IPC server gets a shallow copy: every
@@ -173,7 +195,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the tauri application");
 
-    app.run(move |_app, event| {
+    app.run(move |app, event| {
         // `Exit` is the "the app is really going away" event.
         // `ExitRequested` is **not** the place for the cleanup: it can be
         // prevented (`api.prevent_exit()`), and a registration that is
@@ -185,8 +207,36 @@ pub fn run() {
         // removes it (spec §7.2).
         if matches!(event, tauri::RunEvent::Exit) {
             remove_engine_registration(&run_dir);
+            // **The tunnels go with the app.** They are its children: an
+            // ssh that stays alive after the app is gone keeps the local
+            // ports the tunnels were given, and it looks like a tunnel
+            // nobody owns. (Spec §11 R1: the tunnels die with the GUI.)
+            stop_the_tunnels(app);
         }
     });
+}
+
+/// Stop the tunnels on the way out.
+///
+/// The ssh processes are the app's children, and they must not outlive
+/// it: an ssh that is left behind holds the local ports the tunnels were
+/// given, and the next engine finds it as an orphan — but the port is
+/// taken until then (spec §11 R1: the tunnels die with the GUI).
+///
+/// The routine does the work — the graceful stop first, the hard kill
+/// for the ones that refuse.
+fn stop_the_tunnels(app: &tauri::AppHandle) {
+    // `try_state`, not `state`: this runs on the way out, and a panic
+    // here would keep the app from exiting at all.
+    let Some(services) = app.try_state::<ServicesContainer>() else {
+        return;
+    };
+    match tauri::async_runtime::block_on(engine::stop_every_tunnel(&services)) {
+        Ok(count) => tracing::info!(count, "the tunnels were stopped"),
+        Err(e) => {
+            tracing::warn!(error = %e, "some tunnels did not stop — they were killed");
+        }
+    }
 }
 
 /// Start the local IPC server for the GUI role.

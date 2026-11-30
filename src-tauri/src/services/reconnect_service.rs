@@ -129,7 +129,23 @@ impl ReconnectService {
 ///   backoff exists to prevent.
 fn backoff_delay(attempt: u32, policy: &BackoffPolicy) -> u64 {
     let exponent = attempt.saturating_sub(1).min(MAX_EXPONENT) as i32;
-    let raw = policy.initial_delay_ms as f64 * policy.multiplier.powi(exponent);
+    // **A multiplier below 1 is not a backoff.**
+    //
+    // It would make the delay *shrink* with every attempt: the ladder
+    // would walk down — 1s, 500ms, 250ms — until it hit the floor and
+    // stayed there. A tunnel whose server is down would then be retried
+    // **ten times a second, forever**: the very thing the backoff exists
+    // to prevent. A multiplier of 1 or more is the only thing that is a
+    // backoff, so anything below 1 counts as 1.
+    //
+    // `NaN` is left alone on purpose: it is not "below 1", and the
+    // ceiling below is what it means — "as long as it takes".
+    let multiplier = if policy.multiplier < 1.0 {
+        1.0
+    } else {
+        policy.multiplier
+    };
+    let raw = policy.initial_delay_ms as f64 * multiplier.powi(exponent);
     // `inf` (a huge multiplier) and `NaN` (a multiplier that is not a
     // number) both mean "as long as it takes" — the ceiling.
     let capped = if raw.is_finite() {
@@ -148,3 +164,77 @@ const MAX_EXPONENT: u32 = 32;
 
 /// The smallest delay a backoff step may produce.
 const MIN_DELAY_MS: u64 = 100;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A policy of the usual shape.
+    fn policy(multiplier: f64) -> BackoffPolicy {
+        BackoffPolicy {
+            initial_delay_ms: 1_000,
+            multiplier,
+            max_delay_ms: 30_000,
+            max_attempts: None,
+        }
+    }
+
+    /// A multiplier below 1 would make the delay **shrink** with every
+    /// attempt — and the ladder would walk down to the floor and stay
+    /// there: a permanent ten-hertz retry loop against a server that is
+    /// down.
+    #[test]
+    fn a_multiplier_below_one_does_not_shrink_the_delay() {
+        let policy = policy(0.5);
+        let first = backoff_delay(1, &policy);
+        let second = backoff_delay(2, &policy);
+        let tenth = backoff_delay(10, &policy);
+
+        assert_eq!(first, 1_000, "the first wait is the configured one");
+        assert!(
+            second >= first,
+            "the delay must not shrink: {first}ms then {second}ms"
+        );
+        assert!(
+            tenth >= MIN_DELAY_MS,
+            "the delay must not fall below the floor: {tenth}ms"
+        );
+        // The whole point: **no step is at the floor** — a ladder that
+        // reaches 100ms stays there, and the retry loop runs at 10 Hz
+        // forever.
+        assert!(
+            tenth > MIN_DELAY_MS,
+            "the delay collapsed onto the floor: {tenth}ms"
+        );
+    }
+
+    /// A multiplier of exactly 1 is a flat delay — and it is a backoff.
+    #[test]
+    fn a_multiplier_of_one_keeps_the_delay() {
+        let policy = policy(1.0);
+        assert_eq!(backoff_delay(1, &policy), 1_000);
+        assert_eq!(backoff_delay(5, &policy), 1_000);
+    }
+
+    /// A multiplier above 1 escalates, as it always did.
+    #[test]
+    fn a_multiplier_above_one_escalates() {
+        let policy = policy(2.0);
+        assert_eq!(backoff_delay(1, &policy), 1_000);
+        assert_eq!(backoff_delay(2, &policy), 2_000);
+        assert_eq!(backoff_delay(3, &policy), 4_000);
+    }
+
+    /// A multiplier that is not a number still means "as long as it
+    /// takes" — the ceiling.
+    ///
+    /// (`NaN.pow(0)` is 1 — the zeroth step is the configured delay, as
+    /// it is for every other multiplier. The ceiling arrives with the
+    /// second step.)
+    #[test]
+    fn a_multiplier_that_is_not_a_number_means_the_ceiling() {
+        let policy = policy(f64::NAN);
+        assert_eq!(backoff_delay(1, &policy), 1_000, "the first step");
+        assert_eq!(backoff_delay(2, &policy), 30_000, "the second step");
+    }
+}

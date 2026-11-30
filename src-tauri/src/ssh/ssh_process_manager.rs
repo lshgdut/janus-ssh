@@ -48,13 +48,18 @@ pub trait SshProcessManaging: Send + Sync {
     /// that just spawned a process and wants *that* one gone asks for
     /// it by pid.
     async fn terminate_pid(&self, profile_id: Uuid, pid: i32) -> Result<(), AppError>;
+    /// Stop **every** process this manager spawned.
+    ///
+    /// The last resort: the app is going away, and a process that
+    /// outlives it holds the local ports it was given. The stops run
+    /// concurrently — stopping ten tunnels must not take ten times the
+    /// grace period.
     async fn terminate_all(&self) -> Result<(), AppError>;
-    fn terminate_all_now(&self);
 }
 
 pub struct SshProcessManager {
     /// Track only running PIDs (not full handles) — needed for `terminate`'s
-    /// SIGTERM and for `terminate_all_now`'s synchronous kill. The `Child`
+    /// SIGTERM and for `terminate_all`'s hard kill. The `Child`
     /// belongs to the reaper task; the manager only needs to know the pid.
     ///
     /// The map is behind an `Arc` because the reaper task — which outlives
@@ -192,6 +197,11 @@ impl SshProcessManaging for SshProcessManager {
         Ok(())
     }
 
+    /// Stop **every** process this manager spawned.
+    ///
+    /// The polite way first — `SIGTERM`, and `SIGKILL` for the ones
+    /// that do not go away — and the stops run concurrently: stopping
+    /// ten tunnels must not take ten times the grace period.
     async fn terminate_all(&self) -> Result<(), AppError> {
         let pids: Vec<(Uuid, i32)> = {
             self.live_pids
@@ -201,8 +211,6 @@ impl SshProcessManaging for SshProcessManager {
                 .map(|(id, pid)| (*id, *pid))
                 .collect()
         };
-        // Concurrently: stopping ten tunnels must not take ten times the
-        // grace period.
         let mut tasks = Vec::with_capacity(pids.len());
         for (id, pid) in pids {
             let live_pids = self.live_pids.clone();
@@ -215,21 +223,6 @@ impl SshProcessManaging for SshProcessManager {
         }
         Ok(())
     }
-
-    fn terminate_all_now(&self) {
-        // Sync best-effort SIGKILL on all tracked PIDs. The process group is
-        // killed as well as the process itself: the ssh child is the leader
-        // of its own group, so the group kill takes its children with it.
-        if let Ok(mut pids) = self.live_pids.try_lock() {
-            for (_id, pid) in pids.drain() {
-                // SAFETY: the pids are the ones we spawned.
-                unsafe {
-                    posix::kill(-pid, posix::SIGKILL);
-                    posix::kill(pid, posix::SIGKILL);
-                }
-            }
-        }
-    }
 }
 
 /// SIGTERM → wait → SIGKILL.
@@ -239,7 +232,7 @@ impl SshProcessManaging for SshProcessManager {
 /// [`TERM_GRACE`] is killed.
 ///
 /// **The process group is signalled as well**, exactly like the hard kill
-/// in `terminate_all_now`: the ssh child leads its own group, so the group
+/// in `terminate_all`: the ssh child leads its own group, so the group
 /// signal takes the helpers it spawned (a `ProxyCommand`, say) with it.
 /// Signalling only the ssh process would leave those helpers behind — the
 /// graceful path has to mean the same thing as the hard one.

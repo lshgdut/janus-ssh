@@ -1,23 +1,26 @@
-//! The PID registry sweep — and the signal it must never send.
-//!
-//! `ManagedPIDService::sweep_orphans` clears the entries whose process
-//! is gone, and it does that by sending `SIGKILL` to the process
-//! **group** the entry names: `kill(-pid, …)`.
+//! The PID registry — and the two halves of its clean-up.
 //!
 //! The registry is a **plain JSON file the user can edit**
 //! (`ManagedPID.pid` is an `i32`), so the pid in it is not necessarily
-//! one this engine wrote. A **non-positive** one is not a pid at all:
+//! one this engine wrote. Two things follow, and they pull in opposite
+//! directions:
 //!
-//! - `pid: 0` — `-0 == 0`, and `kill(0, …)` signals **every process in
-//!   the caller's own process group**, the caller included. The CLI dies
-//!   of `SIGKILL` — exit 137, no diagnostic — and in a script the whole
-//!   process group goes with it.
-//! - `pid: -N` — `kill(N, …)`: an arbitrary process, picked by whoever
-//!   wrote the file.
+//! - a **dead** entry has to go — otherwise it refuses every later
+//!   start, for good, with no way out;
+//! - a **live** entry must not be killed on a whim — the pid may have
+//!   been recycled by the system, and killing it would kill somebody
+//!   else's process.
 //!
-//! The sweep is on two hot paths — every engine start (`src/engine.rs`)
-//! and every offline `tunnel start` (`src/cli/tunnel.rs`) — so the file
-//! is one the user can reach. The guard belongs next to the kill.
+//! The two are therefore **two functions**, not one:
+//!
+//! - [`prune_dead_entries`] removes the entries whose process is gone.
+//!   It never signals anything, so it is safe wherever it is called —
+//!   the CLI's offline path uses it, because there a live entry may
+//!   belong to a tunnel that is still forwarding.
+//! - [`reap_live_orphans`] kills the processes that are still alive.
+//!   It is the Swift engine's orphan sweep — the app crashed, its ssh
+//!   children are still running and still holding local ports — and it
+//!   may **only** be called by a process that owns the engine.
 //!
 //! **The reproduction runs in a process group of its own.** A
 //! `kill(0, …)` in the test process would take the whole test run with
@@ -41,13 +44,17 @@ const CHILD_DIR_ENV: &str = "JANUS_SWEEP_CHILD_DIR";
 const CHILD_TEST: &str = "the_sweep_child";
 
 /// Write the PID registry — one entry per pid.
-fn write_registry(dir: &Path, pids: &[i32]) {
+///
+/// The `exe_path` is the **proof** the reap needs: it is the path of
+/// the binary the process was started from, and the reap compares it
+/// with the path the process is running *now*.
+fn write_registry(dir: &Path, pids: &[i32], exe_path: &str) {
     let entries: Vec<serde_json::Value> = pids
         .iter()
         .map(|pid| {
             serde_json::json!({
                 "pid": pid,
-                "exe_path": "/usr/bin/ssh",
+                "exe_path": exe_path,
                 "profile_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
                 "started_at": "2026-11-29T10:00:00Z",
             })
@@ -73,16 +80,11 @@ fn registry_pids(dir: &Path) -> Vec<i64> {
         .collect()
 }
 
-/// Sweep the registry in `dir` — the engine's own routine.
-fn sweep(dir: &Path) {
-    tokio::runtime::Runtime::new()
-        .expect("a tokio runtime")
-        .block_on(async {
-            let store = AtomicJsonStore::new(dir).await.expect("the store");
-            let dao = Arc::new(JsonManagedPIDDAO::new(store));
-            let service = ManagedPIDService::new(dao);
-            service.sweep_orphans().await.expect("the sweep");
-        });
+/// A service over the registry in `dir`.
+async fn service(dir: &Path) -> ManagedPIDService {
+    let store = AtomicJsonStore::new(dir).await.expect("the store");
+    let dao = Arc::new(JsonManagedPIDDAO::new(store));
+    ManagedPIDService::new(dao)
 }
 
 /// The child: the sweep, in a process group of its own.
@@ -90,8 +92,8 @@ fn sweep(dir: &Path) {
 /// The parent runs this test with `CHILD_DIR_ENV` set. Everything the
 /// sweep could kill is inside this process group, so the regression is a
 /// clean test failure instead of a dead test run.
-#[test]
-fn the_sweep_child() {
+#[tokio::test]
+async fn the_sweep_child() {
     let Ok(dir) = std::env::var(CHILD_DIR_ENV) else {
         // The ordinary run — the parent drives the real check.
         return;
@@ -106,8 +108,8 @@ fn the_sweep_child() {
         .expect("the marker process must start");
     let marker_pid = marker.id() as i32;
 
-    write_registry(dir, &[-marker_pid]);
-    sweep(dir);
+    write_registry(dir, &[-marker_pid], "/usr/bin/ssh");
+    prune(dir).await;
 
     // The marker must still be running: the sweep must not signal a
     // process the registry merely names.
@@ -130,8 +132,8 @@ fn the_sweep_child() {
 
     // **A pid of 0.** `kill(-0, …)` is `kill(0, …)`: it signals every
     // process in the caller's own group — this one included.
-    write_registry(dir, &[0]);
-    sweep(dir);
+    write_registry(dir, &[0], "/usr/bin/ssh");
+    prune(dir).await;
 
     assert!(
         registry_pids(dir).is_empty(),
@@ -148,6 +150,11 @@ fn the_sweep_child() {
 
     let _ = marker.kill();
     let _ = marker.wait();
+}
+
+/// Prune the registry in `dir` — the offline path's clean-up.
+async fn prune(dir: &Path) {
+    service(dir).await.prune_dead_entries().await.expect("the prune");
 }
 
 /// A registry pid that is not a process must not take the caller with it.
@@ -189,6 +196,160 @@ fn a_non_positive_pid_does_not_signal_the_caller() {
     assert!(
         registry_pids(dir.path()).is_empty(),
         "the bogus entries were not swept: {:?}",
+        registry_pids(dir.path())
+    );
+}
+
+/// The prune removes the **dead** entries and keeps the **live** ones.
+///
+/// A live entry may belong to a tunnel that is still forwarding — the
+/// offline path must not touch it.
+#[tokio::test]
+async fn the_prune_removes_the_dead_entries_and_keeps_the_live_ones() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A pid that is certainly not running.
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id() as i32;
+    dead.wait().unwrap();
+
+    // A process that stays alive.
+    let mut alive = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let alive_pid = alive.id() as i32;
+
+    write_registry(dir.path(), &[dead_pid, alive_pid], "/usr/bin/ssh");
+    let removed = service(dir.path())
+        .await
+        .prune_dead_entries()
+        .await
+        .expect("the prune");
+
+    assert_eq!(removed, 1, "the dead entry was removed");
+    assert_eq!(
+        registry_pids(dir.path()),
+        vec![alive_pid as i64],
+        "the live entry survives the prune"
+    );
+    assert!(
+        posix::process_is_alive(alive_pid),
+        "the live process was not touched"
+    );
+
+    let _ = alive.kill();
+    let _ = alive.wait();
+}
+
+/// The reap kills a live process **it can prove is ours**.
+///
+/// The proof is the executable path: the path recorded when the process
+/// was spawned has to be the path the process is running *now*. This is
+/// the Swift engine's orphan sweep — the app crashed, its ssh children
+/// are still running and still holding local ports, and a fresh engine
+/// has to take them down.
+#[tokio::test]
+async fn the_reap_kills_a_process_it_can_prove_is_ours() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // The orphan: a process of its own group, the way the engine's ssh
+    // children are.
+    let mut orphan = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let orphan_pid = orphan.id() as i32;
+
+    // The path it is really running — the proof.
+    let exe_path = posix::process_exe_path(orphan_pid).expect("the path of the orphan");
+    assert!(exe_path.ends_with("sleep"), "got: {exe_path}");
+
+    write_registry(dir.path(), &[orphan_pid], &exe_path);
+    let killed = service(dir.path())
+        .await
+        .reap_live_orphans()
+        .await
+        .expect("the reap");
+
+    assert_eq!(killed, 1, "the orphan was killed");
+    // The process is gone.
+    let status = orphan.wait().expect("the orphan is reaped");
+    use std::os::unix::process::ExitStatusExt;
+    assert!(
+        status.signal().is_some(),
+        "the orphan was killed by a signal: {status:?}"
+    );
+    // And the registry is clean.
+    assert!(
+        registry_pids(dir.path()).is_empty(),
+        "the entry was not removed: {:?}",
+        registry_pids(dir.path())
+    );
+}
+
+/// The reap does **not** kill a process it cannot prove is ours.
+///
+/// The registry is a plain JSON file the user can edit, and the system
+/// recycles pids: the number in the file may name somebody else's
+/// process by now. **A wrong kill is worse than a stale port** — so the
+/// entry goes, and the process stays.
+#[tokio::test]
+async fn the_reap_does_not_kill_a_process_it_cannot_prove() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A process that stays alive — and is **not** an ssh.
+    let mut stranger = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let stranger_pid = stranger.id() as i32;
+
+    // The registry claims it is an ssh. It is not: the proof fails.
+    write_registry(dir.path(), &[stranger_pid], "/usr/bin/ssh");
+    let killed = service(dir.path())
+        .await
+        .reap_live_orphans()
+        .await
+        .expect("the reap");
+
+    assert_eq!(killed, 0, "nothing was killed");
+    // **The process is still there.** `try_wait`, not
+    // `process_is_alive`: a killed child stays a zombie until it is
+    // waited for, and a zombie still answers `kill(pid, 0)`.
+    match stranger.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => panic!("the reap killed an innocent process: {status}"),
+        Err(e) => panic!("the process cannot be checked: {e}"),
+    }
+    // The entry is gone all the same — it names nothing we own.
+    assert!(
+        registry_pids(dir.path()).is_empty(),
+        "the entry was not removed: {:?}",
+        registry_pids(dir.path())
+    );
+
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+}
+
+/// The reap removes the entries of the processes that are already gone.
+///
+/// A dead entry is garbage: it would refuse every later start, for good,
+/// with no way out.
+#[tokio::test]
+async fn the_reap_removes_the_entries_of_the_processes_that_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id() as i32;
+    dead.wait().unwrap();
+
+    write_registry(dir.path(), &[dead_pid], "/usr/bin/ssh");
+    let killed = service(dir.path())
+        .await
+        .reap_live_orphans()
+        .await
+        .expect("the reap");
+
+    assert_eq!(killed, 0, "nothing was killed");
+    assert!(
+        registry_pids(dir.path()).is_empty(),
+        "the dead entry was not removed: {:?}",
         registry_pids(dir.path())
     );
 }

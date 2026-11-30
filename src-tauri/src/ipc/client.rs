@@ -7,11 +7,11 @@
 use crate::error::AppError;
 use crate::ipc::rejection;
 use crate::ipc::{
-    io_err, write_frame, ClientFrame, EngineInfo, ServerFrame, WireError, PROTOCOL_VERSION,
+    read_frame_line, write_frame, ClientFrame, EngineInfo, ServerFrame, WireError, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::UnixStream;
 
 /// A connected engine.
@@ -67,13 +67,15 @@ impl IpcClient {
         )
         .await?;
 
-        let mut line = String::new();
-        if reader.read_line(&mut line).await.map_err(io_err)? == 0 {
+        // **The line is read with a ceiling.** The peer is whoever is
+        // listening on the socket — and the handshake is the first thing
+        // that is read, before the token is checked.
+        let Some(line) = read_frame_line(&mut reader).await? else {
             return Err(AppError::Io {
                 path: "<ipc>".into(),
                 reason: "the engine closed the connection during the handshake".into(),
             });
-        }
+        };
         let frame: ServerFrame = serde_json::from_str(line.trim()).map_err(|e| AppError::Decode {
             path: "<ipc>".into(),
             reason: e.to_string(),
@@ -131,16 +133,13 @@ impl IpcClient {
         )
         .await?;
 
-        let mut line = String::new();
         loop {
-            line.clear();
-            let n = self.reader.read_line(&mut line).await.map_err(io_err)?;
-            if n == 0 {
+            let Some(line) = read_frame_line(&mut self.reader).await? else {
                 return Err(AppError::Io {
                     path: "<ipc>".into(),
                     reason: "engine disconnected".into(),
                 });
-            }
+            };
             let frame: ServerFrame = serde_json::from_str(line.trim()).map_err(|e| {
                 AppError::Decode {
                     path: "<ipc>".into(),

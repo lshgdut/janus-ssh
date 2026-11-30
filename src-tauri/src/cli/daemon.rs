@@ -233,6 +233,26 @@ mod runtime {
 
         let services = Arc::new(engine::bootstrap(&data_dir).await?);
 
+        // **The orphan sweep.** The previous owner of the engine may have
+        // died — a crash, a reboot — and its ssh children are still alive
+        // and still holding the local ports the tunnels were given. The
+        // daemon holds the engine lock, so every live entry in the
+        // registry belongs to a previous session: by definition an
+        // orphan. They are taken down here (spec §7.2, risk R7).
+        match engine::reap_live_orphans(&services).await {
+            Ok(killed) => {
+                if killed > 0 {
+                    tracing::info!(killed, "the orphaned ssh processes were taken down");
+                }
+            }
+            Err(e) => {
+                // The sweep is a clean-up, not a reason to refuse to
+                // start: the registry is still readable, and the daemon
+                // still works.
+                tracing::warn!(error = %e, "the orphaned ssh processes could not be taken down");
+            }
+        }
+
         // The socket is bound and the registration is written by the same
         // call the GUI makes (`ipc::server::register`) — one
         // implementation, so the two engine roles cannot drift apart. The
@@ -254,7 +274,11 @@ mod runtime {
         // Clean up — the lock is still held, so no other daemon can have
         // taken over yet. Leaving the registration behind would make the
         // next client believe an engine is running.
-        let _ = services.tunnel_service.stop_all().await;
+        //
+        // **The tunnels go with the daemon**: the ssh processes are its
+        // children, and one that outlives it keeps the local ports it
+        // was given.
+        let _ = engine::stop_every_tunnel(&services).await;
         let _ = Endpoint::remove(&run_dir);
         let _ = std::fs::remove_file(&run_dir.join(crate::ipc::SOCKET_FILE));
         Ok(())

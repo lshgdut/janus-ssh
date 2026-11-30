@@ -22,7 +22,7 @@ pub mod server;
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Wire protocol version. Bump on incompatible frame changes.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -212,5 +212,106 @@ pub fn io_err(e: std::io::Error) -> AppError {
     AppError::Io {
         path: "<ipc>".into(),
         reason: e.to_string(),
+    }
+}
+
+/// The biggest frame the engine accepts.
+///
+/// A frame is a JSON object — a profile list, a settings document, a call.
+/// A megabyte is generous for every one of them.
+///
+/// **The limit is not about the frames this build writes — it is about
+/// the peer.** The socket is on the user's machine, and anything that
+/// can open it can send bytes; a peer that sends a line without an end
+/// would make the reader allocate until the machine runs out of memory.
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Read one newline-delimited frame — with a ceiling on its length.
+///
+/// `read_line` reads until the newline, with no limit at all: the peer
+/// decides how much memory the engine uses. This one gives up at
+/// [`MAX_FRAME_BYTES`], and the connection is closed.
+///
+/// `Ok(None)` — the peer hung up without sending a whole line.
+#[cfg(unix)]
+pub async fn read_frame_line<R>(reader: &mut R) -> Result<Option<String>, AppError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(io_err)?;
+        if available.is_empty() {
+            // The peer hung up. A last line without a newline is still a
+            // line; an empty buffer is not.
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+            };
+        }
+        match available.iter().position(|byte| *byte == b'\n') {
+            Some(end) => {
+                if buf.len() + end + 1 > MAX_FRAME_BYTES {
+                    return Err(frame_too_long());
+                }
+                buf.extend_from_slice(&available[..=end]);
+                reader.consume(end + 1);
+                return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+            }
+            None => {
+                if buf.len() + available.len() > MAX_FRAME_BYTES {
+                    return Err(frame_too_long());
+                }
+                buf.extend_from_slice(available);
+                let read = available.len();
+                reader.consume(read);
+            }
+        }
+    }
+}
+
+/// The frame was longer than [`MAX_FRAME_BYTES`].
+#[cfg(unix)]
+fn frame_too_long() -> AppError {
+    AppError::Decode {
+        path: "<ipc>".into(),
+        reason: format!("a frame may not be longer than {MAX_FRAME_BYTES} bytes"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    /// A line is read whole — the newline comes with it.
+    #[tokio::test]
+    async fn a_line_is_read_whole() {
+        let mut reader = BufReader::new(&b"hello\nworld\n"[..]);
+        assert_eq!(read_frame_line(&mut reader).await.unwrap().as_deref(), Some("hello\n"));
+        assert_eq!(read_frame_line(&mut reader).await.unwrap().as_deref(), Some("world\n"));
+        assert_eq!(read_frame_line(&mut reader).await.unwrap(), None);
+    }
+
+    /// A line longer than the ceiling is **refused** — the peer does not
+    /// get to decide how much memory the engine uses.
+    #[tokio::test]
+    async fn a_line_that_never_ends_is_refused() {
+        let huge = vec![b'x'; MAX_FRAME_BYTES + 16];
+        let mut reader = BufReader::new(&huge[..]);
+        let err = read_frame_line(&mut reader)
+            .await
+            .expect_err("the endless line is refused");
+        assert_eq!(err.kind(), "Decode", "got: {err:?}");
+    }
+
+    /// A line that is too long **with** a newline is refused as well.
+    #[tokio::test]
+    async fn a_line_that_is_too_long_is_refused() {
+        let mut huge = vec![b'x'; MAX_FRAME_BYTES + 1];
+        huge.push(b'\n');
+        let mut reader = BufReader::new(&huge[..]);
+        assert!(read_frame_line(&mut reader).await.is_err(), "the long line is refused");
     }
 }
