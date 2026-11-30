@@ -4,9 +4,12 @@ use crate::engine;
 use crate::error::AppError;
 use crate::ipc;
 use crate::services::services_container::ServicesContainer;
+use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
+use tracing_subscriber::layer::SubscriberExt;
 
 /// The event the GUI emits after every mutating IPC call.
 ///
@@ -26,14 +29,43 @@ pub fn run() {
     // first and make the plugin fail to start ("attempted to set a logger
     // after the logging system was already initialized").
     //
-    // The split is: our own `tracing` events go to stdout, `log` records
-    // (Tauri and its plugins) go through the plugin to the log file.
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .finish();
+    // The split is: our own `tracing` events go to stdout **and** to the
+    // app's own log file, `log` records (Tauri and its plugins) go through
+    // the plugin to the plugin's log file.
+    //
+    // **The file half is not a luxury.** A packaged `.app` started from
+    // Finder has no terminal at all — stdout and stderr go nowhere — so
+    // the message that says why the window did not open would be lost, and
+    // a window that silently refuses to start is a bug report nobody can
+    // file. The file is opened *before* the engine lock is taken, so the
+    // "the engine is busy" message lands in it as well.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    let log_path = app_paths::app_data_dir().join(crate::logging::GUI_LOG_FILE);
+    let file_writer = match crate::logging::open_log_file(&log_path) {
+        Ok(file) => FileWriter::new(file),
+        Err(e) => {
+            // No log file — the terminal output still works, and a log file
+            // that cannot be opened must not take the app down.
+            eprintln!(
+                "janus-ssh: cannot open the log file {}: {e}",
+                log_path.display()
+            );
+            FileWriter::none()
+        }
+    };
+
+    let subscriber = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout))
+        .with(
+            tracing_subscriber::fmt::layer()
+                // No escape codes in the file: it is read by a person (or
+                // by `grep`), not by a terminal that renders them.
+                .with_ansi(false)
+                .with_writer(move || file_writer.clone()),
+        );
     // Fails only if a global subscriber is already installed — nothing we can
     // do about it, and it must not take the app down.
     let _ = tracing::subscriber::set_global_default(subscriber);
@@ -54,6 +86,9 @@ pub fn run() {
             // The user has to know *who* is in the way and what to do about
             // it — a window that silently refuses to start is a bug report
             // nobody can file.
+            //
+            // The message goes to the log file as well as to the terminal:
+            // a packaged `.app` started from Finder has neither.
             let message = ipc::lock::busy_message(&run_dir);
             tracing::error!(error = %e, "{message}");
             eprintln!("janus-ssh: {message}");
@@ -215,5 +250,82 @@ async fn spawn_ipc_server(
 fn remove_engine_registration(run_dir: &Path) {
     if let Err(e) = ipc::endpoint::remove_registration(run_dir) {
         tracing::warn!(error = %e, "could not remove the engine registration");
+    }
+}
+
+/// The file half of the GUI's tracing output.
+///
+/// The file is optional — a log file that cannot be opened must not take
+/// the app down — and a write that fails is dropped: the terminal half of
+/// the output must not break because the file half did.
+#[derive(Clone)]
+struct FileWriter {
+    file: Option<Arc<Mutex<std::fs::File>>>,
+    /// Whether a failed write has already been reported.
+    complained: Arc<AtomicBool>,
+}
+
+impl FileWriter {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            file: Some(Arc::new(Mutex::new(file))),
+            complained: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            file: None,
+            complained: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Write for FileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(file) = &self.file else {
+            return Ok(buf.len());
+        };
+        // A poisoned lock must not silence the log: the file is still
+        // writable, and the poison is a leftover of a panic elsewhere.
+        let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+        // The failure is said once — a log file that cannot be written is
+        // worth saying, but not worth saying on every event.
+        if file.write_all(buf).is_err() && !self.complained.swap(true, Ordering::Relaxed) {
+            eprintln!("janus-ssh: cannot write to the log file");
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The message that explains a refusal to start has to reach the log
+    /// file — a packaged `.app` has no terminal to print it on.
+    #[test]
+    fn the_log_file_gets_what_the_writer_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.log");
+        let file = crate::logging::open_log_file(&path).unwrap();
+        let mut writer = FileWriter::new(file);
+
+        writer.write_all(b"the engine is busy\n").unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("the engine is busy"), "got: {written}");
+    }
+
+    /// No log file is not a reason to lose the output.
+    #[test]
+    fn a_writer_without_a_file_keeps_the_output() {
+        let mut writer = FileWriter::none();
+
+        writer.write_all(b"anything\n").unwrap();
     }
 }

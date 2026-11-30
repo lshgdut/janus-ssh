@@ -182,10 +182,10 @@ mod runtime {
     use super::*;
     use crate::app_paths;
     use crate::engine;
-    use crate::ipc::endpoint::{Endpoint, ENDPOINT_VERSION};
+    use crate::ipc::endpoint::Endpoint;
     use crate::ipc::lock::EngineLock;
     use crate::ipc::role;
-    use crate::ipc::server::{bind_unix, generate_token, ServerContext};
+    use crate::ipc::server::register;
     use crate::services::services_container::ServicesContainer;
     use std::sync::Arc;
     use tokio::sync::watch;
@@ -233,31 +233,13 @@ mod runtime {
 
         let services = Arc::new(engine::bootstrap(&data_dir).await?);
 
-        let sock_path = run_dir.join("engine.sock");
-        let listener = bind_unix(&sock_path)?;
-
-        let token = generate_token();
-        // The registration is written *after* the socket is bound: a client
+        // The socket is bound and the registration is written by the same
+        // call the GUI makes (`ipc::server::register`) — one
+        // implementation, so the two engine roles cannot drift apart. The
+        // registration is written *after* the socket is bound: a client
         // that sees the file can connect right away, and the file is
         // written atomically — a reader never sees half of it (spec §4.3).
-        Endpoint {
-            version: ENDPOINT_VERSION,
-            pid: std::process::id(),
-            role: role::DAEMON.into(),
-            transport: "unix".into(),
-            addr: sock_path.display().to_string(),
-            token: token.clone(),
-            started_at: chrono::Utc::now(),
-        }
-        .write(&run_dir)?;
-
-        let ctx = Arc::new(ServerContext {
-            engine: services.clone(),
-            role: role::DAEMON.into(),
-            started_at: chrono::Utc::now(),
-            token,
-            on_mutated: None,
-        });
+        let (listener, ctx) = register(services.clone(), role::DAEMON, &run_dir, None)?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         spawn_idle_watchdog(
@@ -274,7 +256,7 @@ mod runtime {
         // next client believe an engine is running.
         let _ = services.tunnel_service.stop_all().await;
         let _ = Endpoint::remove(&run_dir);
-        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&run_dir.join(crate::ipc::SOCKET_FILE));
         Ok(())
     }
 

@@ -23,6 +23,14 @@ use tracing::{Event, Id, Metadata, Subscriber};
 /// The name of the daemon's log file, inside the data directory.
 pub const DAEMON_LOG_FILE: &str = "daemon.log";
 
+/// The name of the GUI's log file, inside the data directory.
+///
+/// The GUI is a menu bar app: it is started from Finder, it has no
+/// terminal, and its stdout and stderr go nowhere. Its own log file is
+/// the only place where a message like "the engine is busy, the window
+/// did not open" can be left for the user to find.
+pub const GUI_LOG_FILE: &str = "gui.log";
+
 /// How big the log file may get before it is rotated.
 ///
 /// The daemon writes a handful of lines per lifecycle, so the file grows
