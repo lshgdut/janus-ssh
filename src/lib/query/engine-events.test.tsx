@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, beforeEach } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -15,6 +15,20 @@ function makeWrapper(qc: QueryClient) {
     <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   );
 }
+
+// Every test starts with a fresh mock: the call list is what the tests
+// read, and a call left behind by the previous test would make an
+// assertion pass for the wrong reason.
+//
+// **The braces matter.** `mockReset()` returns the mock, and a hook that
+// returns a function is registered as a teardown — so
+// `beforeEach(() => listenMock.mockReset())` would call the mock once
+// more after the last test. A mock that rejects (the "no Tauri here"
+// case) would then fail the test with an unhandled rejection, and a mock
+// that never resolves would hang the teardown until it times out.
+beforeEach(() => {
+  listenMock.mockReset();
+});
 
 describe("useEngineEvents", () => {
   it("invalidates profile, tunnel and settings queries on a state change", async () => {
@@ -43,9 +57,37 @@ describe("useEngineEvents", () => {
     const qc = new QueryClient();
 
     const { unmount } = renderHook(() => useEngineEvents(), { wrapper: makeWrapper(qc) });
-    await waitFor(() => expect(listenMock).toHaveBeenCalled());
+    await waitFor(() => expect(listenMock).toHaveBeenCalledTimes(1));
 
     unmount();
+
+    await waitFor(() => expect(unlisten).toHaveBeenCalledTimes(1));
+  });
+
+  it("takes the listener down again when the component unmounts before it is registered", async () => {
+    // The listener is registered asynchronously — the component can be
+    // gone by the time the promise resolves. The listener must not be
+    // left behind: it would keep the query client alive and fire into a
+    // component that is no longer on the screen.
+    const unlisten = vi.fn();
+    let resolveListen: (fn: () => void) => void = () => {};
+    listenMock.mockImplementation(
+      () =>
+        new Promise<() => void>((resolve) => {
+          resolveListen = resolve;
+        }),
+    );
+    const qc = new QueryClient();
+
+    const { unmount } = renderHook(() => useEngineEvents(), { wrapper: makeWrapper(qc) });
+    await waitFor(() => expect(listenMock).toHaveBeenCalledTimes(1));
+
+    // The component goes away while the registration is still pending.
+    unmount();
+    expect(unlisten).not.toHaveBeenCalled();
+
+    // Now the registration arrives — the hook has to take it down again.
+    resolveListen(unlisten);
 
     await waitFor(() => expect(unlisten).toHaveBeenCalledTimes(1));
   });
@@ -59,7 +101,7 @@ describe("useEngineEvents", () => {
 
     renderHook(() => useEngineEvents(), { wrapper: makeWrapper(qc) });
 
-    await waitFor(() => expect(listenMock).toHaveBeenCalled());
+    await waitFor(() => expect(listenMock).toHaveBeenCalledTimes(1));
     expect(invalidate).not.toHaveBeenCalled();
   });
 });

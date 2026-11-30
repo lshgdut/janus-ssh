@@ -99,10 +99,17 @@ impl Drop for EngineLock {
 /// role. The two roles need different advice: a daemon can be stopped
 /// from a terminal, another window has to be closed by the user.
 ///
-/// A missing or unreadable endpoint file does not make the message vaguer
-/// than it has to be — the lock says an engine is there, so the message
-/// says an engine is there.
+/// **No endpoint file means the lock holder is not an engine that
+/// registered itself.** That is usually another CLI command holding the
+/// write lock for the length of that command — and there is no daemon to
+/// stop. The message says what is actually true instead of pointing at a
+/// command that cannot help.
 pub fn busy_message(run_dir: &Path) -> String {
+    if !crate::ipc::endpoint::Endpoint::path(run_dir).exists() {
+        return "another janus-ssh process is already using the engine data.\n\
+                Wait for the other command to finish, or quit the other janus-ssh process."
+            .to_string();
+    }
     match crate::ipc::endpoint::Endpoint::read(run_dir) {
         Ok(endpoint) => match endpoint.role.as_str() {
             crate::ipc::role::DAEMON => format!(
@@ -117,12 +124,15 @@ pub fn busy_message(run_dir: &Path) -> String {
             ),
             other => format!(
                 "another janus-ssh engine is already running ({other} pid {}).\n\
-                 Run `janus-ssh daemon stop` first.",
+                 Quit the other janus-ssh process.",
                 endpoint.pid
             ),
         },
-        Err(_) => "another janus-ssh engine is already running.\n\
-                   Run `janus-ssh daemon stop` first."
+        // The registration is there but cannot be read — the engine is
+        // there, its identity is not. Say that, and do not name a command
+        // that may not be the one to run.
+        Err(_) => "another janus-ssh engine is already running, but its registration could not be read.\n\
+                   Quit the other janus-ssh process."
             .to_string(),
     }
 }
@@ -177,17 +187,38 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_registration_still_says_what_to_do() {
+    fn a_missing_registration_does_not_point_at_a_daemon_that_is_not_there() {
         let dir = tempfile::tempdir().unwrap();
 
         let message = busy_message(dir.path());
 
         assert!(
-            message.contains("another janus-ssh engine is already running"),
+            message.contains("another janus-ssh process is already using the engine data"),
+            "got: {message}"
+        );
+        // There is no daemon to stop — the lock holder is most likely
+        // another CLI command that holds the write lock while it runs.
+        assert!(
+            !message.contains("janus-ssh daemon stop"),
+            "got: {message}"
+        );
+        assert!(message.contains("Wait for the other command"), "got: {message}");
+    }
+
+    #[test]
+    fn an_unreadable_registration_does_not_point_at_a_daemon_either() {
+        let dir = tempfile::tempdir().unwrap();
+        // The file is there, but it is not a registration.
+        std::fs::write(crate::ipc::endpoint::Endpoint::path(dir.path()), b"not json").unwrap();
+
+        let message = busy_message(dir.path());
+
+        assert!(
+            message.contains("could not be read"),
             "got: {message}"
         );
         assert!(
-            message.contains("`janus-ssh daemon stop`"),
+            !message.contains("janus-ssh daemon stop"),
             "got: {message}"
         );
     }
