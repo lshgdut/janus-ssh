@@ -559,6 +559,30 @@ fn daemon_stub(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     (stub, marker)
 }
 
+/// A fake ssh that dies at once — `/usr/bin/false`.
+///
+/// It ignores every argument and exits with 1: the verdict a broken ssh
+/// gives, and it gives it in about a millisecond.
+///
+/// **A binary, not a shell script.** The script's cost is not the
+/// `exit 1` — it is the **interpreter's start-up**. On this machine
+/// `/bin/sh` needs ~0.6s (300 runs: p50 622ms, p99 992ms, max
+/// 1041ms), and that time is charged to the tunnel's **one-second
+/// settle window** (`START_SETTLE_TIMEOUT`). A start that misses the
+/// window reports a tunnel that is not running as "started" — the
+/// exit code is 0 instead of 1, and the test fails. `/usr/bin/false`
+/// starts in ~1.5ms (max 10ms over the same 300 runs), so the window
+/// keeps a hundredfold margin instead of a hair's breadth.
+fn ssh_that_dies() -> std::path::PathBuf {
+    let path = std::path::PathBuf::from("/usr/bin/false");
+    assert!(
+        path.exists(),
+        "the fake ssh must be there: {}",
+        path.display()
+    );
+    path
+}
+
 /// `stop-all` counts the tunnels it **stopped**.
 ///
 /// A tunnel that is waiting for its retry is down — but it is not idle:
@@ -574,14 +598,7 @@ fn stopping_everything_counts_a_tunnel_that_is_waiting_for_its_retry() {
 
     // A fake ssh that dies at once: the tunnel goes down and waits for
     // its retry.
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("fake-ssh-dies");
-    std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_SSH_BIN", ssh_that_dies());
 
     let add = run_argv(&[
         "profile",
@@ -601,8 +618,8 @@ fn stopping_everything_counts_a_tunnel_that_is_waiting_for_its_retry() {
     assert!(start.stderr.contains("ssh exited"), "stderr: {}", start.stderr);
 
     // The ssh process dies at once — the tunnel waits for its retry.
-    // (Waiting for the state, not guessing a sleep: the shell script
-    // takes a moment to come up and to die.)
+    // (Waiting for the state, not guessing a sleep: the process has to
+    // come up and die first.)
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let status = loop {
         let status = run_argv(&["tunnel", "status", "--json"]);
@@ -615,7 +632,7 @@ fn stopping_everything_counts_a_tunnel_that_is_waiting_for_its_retry() {
             "the tunnel never started waiting for its retry: {}",
             status.stdout
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     };
     assert!(
         status.stdout.contains("\"last_error\":\"ssh exited"),
@@ -652,14 +669,7 @@ fn a_start_whose_ssh_dies_at_once_reports_the_failure() {
     std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
 
     // A fake ssh that dies at once.
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("fake-ssh-dies");
-    std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_SSH_BIN", ssh_that_dies());
 
     let add = run_argv(&[
         "profile",

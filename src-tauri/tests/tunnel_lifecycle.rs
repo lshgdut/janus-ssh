@@ -1,8 +1,14 @@
 //! The tunnel lifecycle, exercised against a **fake ssh**.
 //!
-//! `JANUS_SSH_BIN` points the engine at a script that stands in for ssh:
-//! it writes a line to a log (so the test can count how many processes were
-//! started) and then sleeps. Nothing leaves the machine.
+//! `JANUS_SSH_BIN` points the engine at something that stands in for
+//! ssh. For a tunnel that is supposed to stay up it is a script that
+//! writes a line to a log (so the test can count how many processes were
+//! started) and then sleeps. For a tunnel that is supposed to **die at
+//! once** it is `/usr/bin/false` — a binary, because a shell script has
+//! to be interpreted before it does anything, and that start-up (about
+//! 0.6s here, and not the same from one attempt to the next) would be
+//! charged to the very attempts these tests measure. Nothing leaves the
+//! machine either way.
 //!
 //! What is verified here is the part the engine got wrong for a long time:
 //!
@@ -64,11 +70,45 @@ fn fake_ssh(dir: &Path) -> (PathBuf, PathBuf) {
     (script, log)
 }
 
+/// A fake ssh that dies at once — `/usr/bin/false`.
+///
+/// It ignores every argument and exits with 1: the verdict a broken ssh
+/// gives, and it gives it in about a millisecond.
+///
+/// **A binary, not a shell script.** The script's cost is not the
+/// `exit 1` — it is the **interpreter's start-up**. On this machine
+/// `/bin/sh` needs ~0.6s (300 runs: p50 622ms, p99 992ms, max
+/// 1041ms), and that time is charged to the attempt the test is trying
+/// to measure. What made it worse: the start-up is not constant — it
+/// ranges over 0.4s from one run to the next — and that spread landed
+/// **in the gaps** between the attempts. The first retry's gap could
+/// come out 40% shorter than the backoff really was, and the
+/// assertion failed. `/usr/bin/false` starts in ~1.5ms (max 10ms over
+/// the same 300 runs).
+fn fake_ssh_that_dies_at_once() -> PathBuf {
+    let path = PathBuf::from("/usr/bin/false");
+    assert!(
+        path.exists(),
+        "the fake ssh must be there: {}",
+        path.display()
+    );
+    path
+}
+
 /// A fake ssh that dies at once: it logs that it started and exits.
 ///
 /// This is the ssh of a server that is **down** — the case the
 /// auto-reconnect has to survive without turning into a busy loop.
-fn fake_ssh_that_dies(dir: &Path) -> (PathBuf, PathBuf) {
+///
+/// **Only the daemon test uses it.** It is a shell script, and the
+/// interpreter's start-up is charged to every attempt — the daemon
+/// lives in another thread, so a log file is the only channel the
+/// test can watch. The assertions there are about the **count** of the
+/// attempts, which a slow start-up does not distort: the count only
+/// has to arrive within a window of seconds. The tests that measure
+/// the **gaps** between the attempts use [`fake_ssh_that_dies_at_once`]
+/// and watch the engine's own timestamps instead.
+fn fake_ssh_that_dies_and_logs(dir: &Path) -> (PathBuf, PathBuf) {
     let script = dir.join("fake-ssh-dies");
     let log = dir.join("fake-ssh-dies.log");
     std::fs::write(
@@ -79,6 +119,92 @@ fn fake_ssh_that_dies(dir: &Path) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     (script, log)
+}
+
+/// The attempts the engine made — and when.
+///
+/// The engine writes `started_at` into the tunnel every time it
+/// launches the ssh process: the first attempt and every retry. The
+/// value is the moment the launch happened, so the test measures the
+/// **engine's** backoff — not how long the fake ssh took to come up.
+///
+/// **Why not the fake ssh's own log.** A shell script has to be
+/// *interpreted* before it writes its first line, and that start-up
+/// (about 0.6s here, and not the same from one attempt to the next)
+/// was charged to the attempt — straight into the gaps the backoff
+/// tests measure. The fake ssh is a binary now, and the timestamps
+/// below are the engine's own.
+struct Attempts {
+    times: Arc<Mutex<Vec<chrono::DateTime<chrono::Utc>>>>,
+}
+
+impl Attempts {
+    /// Watch the attempts of a tunnel.
+    ///
+    /// The watcher has to run for the whole test: the tunnel holds
+    /// only the **last** `started_at`, so an attempt that goes by
+    /// while the watcher is asleep is gone for good. The poll is
+    /// frequent — the attempts are at least 200ms apart — so an
+    /// attempt is not missed.
+    fn watch(engine: &ServicesContainer, profile_id: Uuid) -> Attempts {
+        let service = engine.tunnel_service.clone();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn({
+            let times = times.clone();
+            async move {
+                loop {
+                    if let Some(tunnel) = service.get(&profile_id).await {
+                        if let Some(started_at) = tunnel.started_at {
+                            let mut times = times.lock().unwrap();
+                            if times.last() != Some(&started_at) {
+                                times.push(started_at);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        });
+        Attempts { times }
+    }
+
+    /// The attempts so far — the moment each one was launched.
+    fn times(&self) -> Vec<chrono::DateTime<chrono::Utc>> {
+        self.times.lock().unwrap().clone()
+    }
+
+    /// How many attempts have been made.
+    fn count(&self) -> usize {
+        self.times.lock().unwrap().len()
+    }
+}
+
+/// Wait until the watcher has seen `n` attempts.
+///
+/// The attempts it has seen are returned — the moment each one was
+/// launched. The wait is bounded: a timeout gives back what there is,
+/// and the caller decides what that means.
+async fn wait_for_attempts(
+    attempts: &Attempts,
+    n: usize,
+    timeout: Duration,
+) -> Vec<chrono::DateTime<chrono::Utc>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let times = attempts.times();
+        if times.len() >= n || std::time::Instant::now() >= deadline {
+            return times;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// The gaps between the attempts — how long the backoff waited.
+fn gaps_between(times: &[chrono::DateTime<chrono::Utc>]) -> Vec<Duration> {
+    times
+        .windows(2)
+        .map(|w| (w[1] - w[0]).to_std().unwrap_or_default())
+        .collect()
 }
 
 /// Write the settings — with the backoff policy the test needs.
@@ -114,28 +240,6 @@ fn start_count(log: &Path) -> usize {
     match std::fs::read_to_string(log) {
         Ok(text) => text.lines().filter(|l| l.trim() == "started").count(),
         Err(_) => 0,
-    }
-}
-
-/// The times at which the fake ssh was started.
-///
-/// The **gaps** between them are the backoff: a backoff that escalates
-/// leaves gaps that grow. The times are the moments the log was read, so
-/// they are up to one poll interval late — the assertions leave room for
-/// that.
-async fn start_times(log: &Path, count: usize, timeout: Duration) -> Vec<Duration> {
-    let started = std::time::Instant::now();
-    let mut times: Vec<Duration> = Vec::new();
-    let deadline = started + timeout;
-    loop {
-        let seen = start_count(log);
-        while times.len() < seen {
-            times.push(started.elapsed());
-        }
-        if times.len() >= count || std::time::Instant::now() >= deadline {
-            return times;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -469,19 +573,19 @@ async fn the_engine_loads_the_profile_it_was_built_with() {
 async fn a_ssh_that_dies_immediately_is_not_retried_once_a_second() {
     let _guard = env_guard();
     let dir = tempfile::tempdir().unwrap();
-    let (script, log) = fake_ssh_that_dies(dir.path());
-    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_SSH_BIN", fake_ssh_that_dies_at_once());
 
     // The **default** policy: 1s, ×2, a 30s ceiling, no attempt limit.
     let profile_id = write_profile(dir.path(), "doomed", true);
     let engine = engine::bootstrap(dir.path()).await.unwrap();
+    let attempts = Attempts::watch(&engine, profile_id);
 
     engine.tunnel_service.start(profile_id).await.unwrap();
 
     // Twelve seconds of watching. With a backoff that grows the attempts
     // land at 0s, 1s, 3s and 7s — four of them. A backoff that never grew
     // would attempt **every** second: thirteen.
-    let times = start_times(&log, 6, Duration::from_secs(12)).await;
+    let times = wait_for_attempts(&attempts, 6, Duration::from_secs(12)).await;
     assert!(
         times.len() <= 5,
         "the attempts converge instead of running at 1 Hz: {times:?}"
@@ -495,7 +599,13 @@ async fn a_ssh_that_dies_immediately_is_not_retried_once_a_second() {
     );
 
     // The gaps grow: the backoff escalates.
-    let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    //
+    // The gaps are the **engine's own** — the moment it launched each
+    // attempt. They are not the moment a shell script got round to
+    // writing its log line: that start-up is neither fast nor the same
+    // from one attempt to the next, and it landed straight in these
+    // numbers.
+    let gaps = gaps_between(&times);
     assert!(gaps.len() >= 3, "enough gaps to look at: {gaps:?}");
     assert!(gaps[0] >= Duration::from_millis(900), "the first retry waits a second: {gaps:?}");
     assert!(gaps[1] >= Duration::from_millis(1800), "the second retry waits two: {gaps:?}");
@@ -503,10 +613,14 @@ async fn a_ssh_that_dies_immediately_is_not_retried_once_a_second() {
 
     // The user stops it: nothing may come back.
     engine.tunnel_service.stop(profile_id).await.unwrap();
-    let after_stop = start_count(&log);
+    // An attempt that was already on its way when the stop landed is
+    // still an attempt — let the watcher see it before the count is
+    // taken.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after_stop = attempts.count();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
-        start_count(&log),
+        attempts.count(),
         after_stop,
         "a stopped tunnel stays stopped"
     );
@@ -519,8 +633,7 @@ async fn a_ssh_that_dies_immediately_is_not_retried_once_a_second() {
 async fn the_backoff_grows_with_every_failed_attempt() {
     let _guard = env_guard();
     let dir = tempfile::tempdir().unwrap();
-    let (script, log) = fake_ssh_that_dies(dir.path());
-    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_SSH_BIN", fake_ssh_that_dies_at_once());
     // 200ms, ×2 — the same shape as the default policy, small enough to
     // watch the whole ladder.
     write_settings(
@@ -535,12 +648,16 @@ async fn the_backoff_grows_with_every_failed_attempt() {
 
     let profile_id = write_profile(dir.path(), "doomed", true);
     let engine = engine::bootstrap(dir.path()).await.unwrap();
+    let attempts = Attempts::watch(&engine, profile_id);
 
     engine.tunnel_service.start(profile_id).await.unwrap();
 
-    let times = start_times(&log, 5, Duration::from_secs(6)).await;
-    assert!(times.len() >= 4, "enough attempts to see the ladder: {times:?}");
-    let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    let times = wait_for_attempts(&attempts, 5, Duration::from_secs(12)).await;
+    // **Five** attempts, not four: the assertions below look at the
+    // fourth gap, and a test that indexes past the end of its own
+    // vector dies with an index panic instead of a readable failure.
+    assert!(times.len() >= 5, "enough attempts to see the ladder: {times:?}");
+    let gaps = gaps_between(&times);
     assert!(gaps[0] >= Duration::from_millis(150), "200ms: {gaps:?}");
     assert!(gaps[1] >= Duration::from_millis(300), "400ms: {gaps:?}");
     assert!(gaps[2] >= Duration::from_millis(600), "800ms: {gaps:?}");
@@ -555,12 +672,15 @@ async fn the_backoff_grows_with_every_failed_attempt() {
 async fn the_reconnect_gives_up_after_the_configured_number_of_attempts() {
     let _guard = env_guard();
     let dir = tempfile::tempdir().unwrap();
-    let (script, log) = fake_ssh_that_dies(dir.path());
-    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_SSH_BIN", fake_ssh_that_dies_at_once());
+    // 300ms, ×2, three attempts and then no more. The delay is a
+    // **test parameter**: what matters is the number of attempts, and a
+    // delay that is long enough leaves the watcher room to see every
+    // one of them.
     write_settings(
         dir.path(),
         serde_json::json!({
-            "initial_delay_ms": 100,
+            "initial_delay_ms": 300,
             "multiplier": 2.0,
             "max_delay_ms": 1000,
             "max_attempts": 3,
@@ -569,16 +689,17 @@ async fn the_reconnect_gives_up_after_the_configured_number_of_attempts() {
 
     let profile_id = write_profile(dir.path(), "doomed", true);
     let engine = engine::bootstrap(dir.path()).await.unwrap();
+    let attempts = Attempts::watch(&engine, profile_id);
 
     engine.tunnel_service.start(profile_id).await.unwrap();
 
     // The start itself plus three retries — and then it gives up.
-    let times = start_times(&log, 4, Duration::from_secs(5)).await;
+    let times = wait_for_attempts(&attempts, 4, Duration::from_secs(12)).await;
     assert_eq!(times.len(), 4, "one start and three retries: {times:?}");
 
     // And nothing comes along afterwards.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(start_count(&log), 4, "the retries stopped: {times:?}");
+    assert_eq!(attempts.count(), 4, "the retries stopped: {times:?}");
 
     // The tunnel says what happened.
     let tunnel = engine.tunnel_service.get(&profile_id).await.unwrap();
@@ -598,8 +719,7 @@ async fn the_reconnect_gives_up_after_the_configured_number_of_attempts() {
 async fn a_stop_during_the_reconnect_backoff_keeps_the_tunnel_stopped() {
     let _guard = env_guard();
     let dir = tempfile::tempdir().unwrap();
-    let (script, log) = fake_ssh_that_dies(dir.path());
-    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_SSH_BIN", fake_ssh_that_dies_at_once());
     // A long first delay: the stop is guaranteed to land while the
     // reconnect is waiting.
     write_settings(
@@ -614,10 +734,11 @@ async fn a_stop_during_the_reconnect_backoff_keeps_the_tunnel_stopped() {
 
     let profile_id = write_profile(dir.path(), "doomed", true);
     let engine = engine::bootstrap(dir.path()).await.unwrap();
+    let attempts = Attempts::watch(&engine, profile_id);
 
     engine.tunnel_service.start(profile_id).await.unwrap();
     assert_eq!(
-        wait_for_start_count(&log, 1, Duration::from_secs(10)).await,
+        wait_for_attempts(&attempts, 1, Duration::from_secs(10)).await.len(),
         1,
         "the fake ssh started once"
     );
@@ -629,7 +750,7 @@ async fn a_stop_during_the_reconnect_backoff_keeps_the_tunnel_stopped() {
 
     // Well past the delay the retry was going to wait.
     tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!(start_count(&log), 1, "the retry did not happen");
+    assert_eq!(attempts.count(), 1, "the retry did not happen");
     let tunnel = engine.tunnel_service.get(&profile_id).await.unwrap();
     assert_eq!(tunnel.state, TunnelState::Stopped, "the tunnel stayed stopped");
     assert!(
@@ -855,8 +976,7 @@ async fn stop_all_names_every_tunnel_that_refused_to_stop() {
 async fn a_tunnel_that_is_waiting_for_its_retry_says_reconnecting() {
     let _guard = env_guard();
     let dir = tempfile::tempdir().unwrap();
-    let (script, log) = fake_ssh_that_dies(dir.path());
-    std::env::set_var("JANUS_SSH_BIN", &script);
+    std::env::set_var("JANUS_SSH_BIN", fake_ssh_that_dies_at_once());
     // A long first delay: the tunnel stays in the backoff window while
     // the test looks at it.
     write_settings(
@@ -871,10 +991,11 @@ async fn a_tunnel_that_is_waiting_for_its_retry_says_reconnecting() {
 
     let profile_id = write_profile(dir.path(), "doomed", true);
     let engine = engine::bootstrap(dir.path()).await.unwrap();
+    let attempts = Attempts::watch(&engine, profile_id);
 
     engine.tunnel_service.start(profile_id).await.unwrap();
     assert_eq!(
-        wait_for_start_count(&log, 1, Duration::from_secs(10)).await,
+        wait_for_attempts(&attempts, 1, Duration::from_secs(10)).await.len(),
         1,
         "the fake ssh started once"
     );
@@ -903,7 +1024,7 @@ async fn a_tunnel_that_is_waiting_for_its_retry_says_reconnecting() {
         "a stopped tunnel is not running: {stopped:?}"
     );
     tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!(start_count(&log), 1, "the retry did not happen");
+    assert_eq!(attempts.count(), 1, "the retry did not happen");
 
     std::env::remove_var("JANUS_SSH_BIN");
 }
@@ -1187,7 +1308,7 @@ async fn starting_a_running_tunnel_is_refused() {
 async fn the_daemon_outlives_the_backoff_of_a_tunnel_that_keeps_dying() {
     let _guard = env_guard();
     let dir = tempfile::tempdir().unwrap();
-    let (script, log) = fake_ssh_that_dies(dir.path());
+    let (script, log) = fake_ssh_that_dies_and_logs(dir.path());
     std::env::set_var("JANUS_SSH_BIN", &script);
     std::env::set_var("JANUS_DATA_DIR", dir.path());
 
