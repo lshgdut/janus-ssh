@@ -41,6 +41,7 @@
 - *(cli)* Tunnel 子命令、无头守护进程与 daemon 管理
 - *(ui)* 引擎状态变更事件让 CLI 改动在 GUI 里立刻可见
 - *(cli)* 加一条从 Swift 版迁移配置的命令
+- *(gui)* 补上隧道状态、profile 编辑器和完整的设置页
 
 ### 🐛 Bug Fixes
 
@@ -75,6 +76,9 @@
 - *(gui)* 让引擎冲突的提示在打包应用里也看得见，并收敛重复的引擎登记代码
 - *(ssh)* 把孤儿清理拆成"删死条目"和"杀活孤儿"，并给启停加上 generation 守卫
 - *(ssh)* 让 ssh 配置解析接受 keyword=value 并按 OpenSSH 规则处理注释
+- *(gui)* 命令参数名按 Tauri 的 camelCase 约定
+- *(gui)* 菜单栏图标换成带菜单的 template 图标
+- *(ci)* Release workflow 不再把空的签名变量传给 Tauri
 
 ### 💼 Other
 
@@ -110,6 +114,7 @@
 - *(cli)* 让 host list 的测试不再读开发者真实的 ssh 配置
 - 把常用命令与发版流程接回 Makefile
 - 重新生成 CHANGELOG.md
+- 加一条 make install-app,把打包好的 App 装进 /Applications
 
 ### 🚜 Refactor
 
@@ -118,6 +123,10 @@
 ### 📚 Documentation
 
 - 📝 docs(adr): add ADRs 0011-0013 + update architecture.md
+
+### ⚙️ Miscellaneous Tasks
+
+- 🔖 chore(release): update CHANGELOG for 0.4.1
 ## [swift-v0.3.1-final] - 2026-09-09
 
 ### 🚀 Features
