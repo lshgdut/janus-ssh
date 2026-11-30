@@ -35,14 +35,14 @@ describe("createProfile", () => {
     });
     const result = await createProfile({
       name: "dev",
-      ssh_host_alias: "home",
+      sshHostAlias: "home",
       forwards: [],
       behavior: { enabled: true, auto_reconnect: true, auto_start: false },
     });
     expect(result.name).toBe("dev");
     expect(invokeMock).toHaveBeenCalledWith("create_profile", {
       name: "dev",
-      ssh_host_alias: "home",
+      sshHostAlias: "home",
       forwards: [],
       behavior: { enabled: true, auto_reconnect: true, auto_start: false },
     });

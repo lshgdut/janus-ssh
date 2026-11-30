@@ -11,12 +11,25 @@ export async function listProfiles(): Promise<Profile[]> {
   return ProfileSchema.array().parse(raw);
 }
 
-export async function createProfile(input: {
+/**
+ * The arguments of `create_profile`.
+ *
+ * The **command argument** names are camelCase — Tauri v2 renames a Rust
+ * parameter `ssh_host_alias` to `sshHostAlias` on this side of the
+ * boundary. The **payload fields** (`forwards`, `behavior`) stay
+ * snake_case: those are serde's business, not Tauri's.
+ */
+// A `type`, not an `interface`: an interface has no implicit index
+// signature, so it is not assignable to Tauri's `InvokeArgs`
+// (`Record<string, unknown>`) — and `invoke` takes the payload as-is.
+export type CreateProfileInput = {
   name: string;
-  ssh_host_alias: string;
+  sshHostAlias: string;
   forwards: PortForward[];
   behavior: Behavior;
-}): Promise<Profile> {
+};
+
+export async function createProfile(input: CreateProfileInput): Promise<Profile> {
   const raw = await invoke<unknown>("create_profile", input);
   return ProfileSchema.parse(raw);
 }

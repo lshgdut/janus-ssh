@@ -128,6 +128,14 @@ Conventions worth knowing:
 - **Only mutation hooks call `toast.*`** (with `t()` for i18n). Views and components never toast directly.
 - **Settings updates are PATCH-shaped**: `useUpdateSettings` merges the patch into the cached object and sends the full settings; the backend rejects no-op writes.
 - `src/lib/api/*` command names are snake_case and must match `src-tauri/src/commands/*.rs` exactly.
+- **The command *argument* names are camelCase; the payload *fields* are snake_case.**
+  Tauri v2 renames a Rust parameter `profile_id` to `profileId` on the
+  JavaScript side — that is the framework's default, not a choice. So
+  `invoke("start_tunnel", { profileId })`, while a `Profile`'s own fields
+  (`ssh_host_alias`) stay snake_case, because those are serde's. Getting it
+  wrong fails at the boundary with ``invalid args `profileId` for command
+  `start_tunnel` `` — and the frontend test suite cannot catch it, because
+  the tests mock `invoke` and only assert the shape they were written with.
 - Test files live next to their source as `*.test.ts` / `*.test.tsx`. API tests mock the IPC boundary with `vi.hoisted` + `vi.mock("@tauri-apps/api/core", …)`.
 - The `SettingsView` language `<select>` has both `value` and `defaultValue` — a known React warning, logged and deferred.
 
