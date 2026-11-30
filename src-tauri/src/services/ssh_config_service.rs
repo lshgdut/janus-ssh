@@ -433,6 +433,9 @@ struct HostBlock {
 /// config that spells it the other way used to lose its host and its
 /// user.
 ///
+/// A line is split into its keyword and its value by [`split_keyword_value`]
+/// — the rules it follows are the ones `ssh` follows.
+///
 /// The options of a block are kept even when the block names no host:
 /// `Host *` sets options for every host. This parser used to drop them
 /// — an SSH config is a flat list of "first match wins" keywords, and
@@ -455,12 +458,8 @@ fn parse_ssh_config(content: &str) -> Vec<ConfigItem> {
     let mut block_at = 0;
 
     for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let (key, value) = match trimmed.split_once(char::is_whitespace) {
-            Some((k, v)) => (k, strip_comment(v).trim()),
+        let (key, value) = match split_keyword_value(line) {
+            Some(pair) => pair,
             None => continue,
         };
 
@@ -515,7 +514,7 @@ fn parse_ssh_config(content: &str) -> Vec<ConfigItem> {
             // `Host *` + `User`/`IdentityFile` invisible.
             //
             // The keywords are case-insensitive.
-            options.push((key.to_ascii_lowercase(), value.to_string()));
+            options.push((key.to_ascii_lowercase(), value));
         }
     }
 
@@ -557,14 +556,77 @@ fn flush_block(
     );
 }
 
-/// A config line's value, without its trailing comment.
+/// Split a config line into its keyword and its value.
 ///
-/// `#` starts a comment in an SSH config wherever it appears.
-fn strip_comment(value: &str) -> &str {
-    match value.find('#') {
-        Some(at) => value[..at].trim_end(),
-        None => value,
+/// The rules are the ones `ssh` follows — they were checked against the
+/// OpenSSH on this machine (`ssh -G` on OpenSSH 10.2), not guessed:
+///
+/// - The keyword and its value may be separated by whitespace **or** by
+///   an `=`: `HostName p.example.com` and `HostName=p.example.com` say
+///   the same thing. The `=` may also stand on its own, with whitespace
+///   around it: `HostName = p.example.com` is the same as well.
+/// - A `#` starts a comment when it **begins a token** — at the start of
+///   the line, or right after the whitespace or the `=` that separated it
+///   from the keyword. A `#` inside a token is an ordinary character:
+///   `HostName p.example#bar.com` names that host, it does not cut the
+///   line short.
+///
+/// `None` for a line that carries no keyword — an empty line, a comment,
+/// or a keyword with no value at all (`ssh` rejects those with "no
+/// argument after keyword"; dropping the line keeps the keyword unset,
+/// which is what a reader of the config would take from it).
+fn split_keyword_value(line: &str) -> Option<(String, String)> {
+    let rest = line.trim_start();
+
+    // A comment line.
+    if rest.starts_with('#') {
+        return None;
     }
+
+    // The keyword ends at the first whitespace or `=`.
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let keyword = rest[..end].to_string();
+
+    // The value may be separated from the keyword by whitespace, by an
+    // `=`, or by both.
+    let value = rest[end..].trim_start();
+    let value = value.strip_prefix('=').unwrap_or(value).trim_start();
+
+    // The comment, if there is one.
+    let value = match comment_start(value) {
+        Some(at) => &value[..at],
+        None => value,
+    };
+    let value = value.trim_end();
+
+    if value.is_empty() {
+        return None;
+    }
+
+    Some((keyword, value.to_string()))
+}
+
+/// Where the comment of a value starts.
+///
+/// A `#` begins a comment when it starts a token — at the beginning of the
+/// value, or right after whitespace. A `#` inside a token is an ordinary
+/// character, so `p.example#bar.com` is a hostname and not a hostname
+/// followed by a comment.
+fn comment_start(value: &str) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'#' && (at == 0 || bytes[at - 1].is_ascii_whitespace()) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The files an `Include` pattern names.
@@ -1214,5 +1276,90 @@ mod tests {
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].alias, "prod");
         assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
+    }
+
+    // --- the `keyword=value` form and the comment rule ---
+    //
+    // Both were checked against the OpenSSH on this machine (`ssh -G` on
+    // OpenSSH 10.2), not read off the source: `ssh` accepts the `=` form,
+    // and it starts a comment only at a `#` that begins a token.
+
+    #[test]
+    fn an_equals_sign_may_separate_the_keyword_from_its_value() {
+        // `ssh` accepts `HostName=example.com` — the keyword and the value
+        // do not need whitespace between them. The parser used to drop
+        // such a line whole, and the host lost its hostname and its user.
+        let items = parse_ssh_config(
+            "Host prod\n  HostName=example.com\n  Port=2222\n  User=gopher\n",
+        );
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].hostname.as_deref(), Some("example.com"));
+        assert_eq!(hosts[0].port, Some(2222));
+        assert_eq!(hosts[0].user.as_deref(), Some("gopher"));
+    }
+
+    #[test]
+    fn the_equals_sign_may_stand_on_its_own() {
+        // `HostName = example.com` — the `=` is a separator, and the
+        // whitespace around it does not change that.
+        let items = parse_ssh_config("Host prod\n  HostName = example.com\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].hostname.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn an_equals_sign_inside_a_value_is_part_of_the_value() {
+        // The `=` separates the keyword from the value — it does not split
+        // the value. `HostName a=b` is the host `a=b`.
+        let items = parse_ssh_config("Host prod\n  HostName a=b\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].hostname.as_deref(), Some("a=b"));
+    }
+
+    #[test]
+    fn an_equals_sign_may_separate_a_host_line_too() {
+        // `Host=prod` names one host, exactly like `Host prod` does.
+        let items = parse_ssh_config("Host=prod\n  HostName p.example.com\n");
+        assert_eq!(aliases(items), vec!["prod"]);
+    }
+
+    #[test]
+    fn a_hash_inside_a_value_is_not_a_comment() {
+        // `ssh` starts a comment at a `#` that begins a token. A `#` inside
+        // a token is an ordinary character — `p.example#bar.com` is the
+        // hostname. The parser used to cut the value at the first `#`,
+        // wherever it was.
+        let items = parse_ssh_config("Host prod\n  HostName p.example#bar.com\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].hostname.as_deref(), Some("p.example#bar.com"));
+    }
+
+    #[test]
+    fn a_hash_after_whitespace_starts_a_comment() {
+        // `Port 22 # the default` — the comment starts at the `#`, and the
+        // value is `22`.
+        let items = parse_ssh_config("Host prod\n  Port 22 # the default\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].port, Some(22));
+    }
+
+    #[test]
+    fn a_hash_after_an_equals_sign_starts_a_comment() {
+        // The `#` begins the value, so the whole value is the comment:
+        // `ssh` reads that as "no value at all", and so does the parser —
+        // the keyword stays unset instead of becoming an empty string.
+        let items = parse_ssh_config("Host prod\n  HostName= # nothing\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].hostname, None);
+    }
+
+    #[test]
+    fn a_keyword_without_a_value_carries_nothing() {
+        // `ssh` rejects such a line ("no argument after keyword"). The
+        // parser drops it — an empty value would be worse than no value.
+        let items = parse_ssh_config("Host prod\n  HostName\n  Port 22\n");
+        let hosts = hosts_of(items);
+        assert_eq!(hosts[0].hostname, None);
+        assert_eq!(hosts[0].port, Some(22));
     }
 }
