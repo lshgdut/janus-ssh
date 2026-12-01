@@ -108,6 +108,22 @@ describe("ProfileRow", () => {
     expect(screen.getByRole("button", { name: /start/i })).toBeEnabled();
   });
 
+  it("marks the whole item with the state's colour, not just the badge", () => {
+    render(
+      wrap(
+        <ProfileRow
+          profile={profile}
+          state="Running"
+          onStart={() => {}}
+          onStop={() => {}}
+        />
+      )
+    );
+    const row = screen.getByTestId(`profile-row-${profile.id}`);
+    expect(row.className).toContain("border-green-500/60");
+    expect(row.querySelector(".bg-green-500")).not.toBeNull();
+  });
+
   it("keeps Stop enabled in the Error state — the ssh may still be alive", () => {
     render(
       wrap(
