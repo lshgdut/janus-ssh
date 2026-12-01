@@ -1,6 +1,6 @@
 import { Outlet } from "react-router-dom";
 import { useSettings } from "@/lib/query/settings";
-import { useEngineEvents } from "@/lib/query/engine-events";
+import { useEngineEvents, useTrayCommands } from "@/lib/query/engine-events";
 import { useThemeApplier } from "@/hooks/useThemeApplier";
 import { Sidebar } from "./Sidebar";
 import { Toaster } from "@/components/feedback/Toaster";
@@ -11,6 +11,9 @@ export function AppShell() {
   // The CLI drives the same engine over local IPC — refresh the window
   // when it changes something behind our back.
   useEngineEvents();
+  // The menu bar's commands: "Settings…" navigates, "Refresh SSH Config"
+  // re-reads the hosts.
+  useTrayCommands();
 
   return (
     <div className="flex h-screen bg-background text-foreground">

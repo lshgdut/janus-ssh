@@ -17,6 +17,13 @@ use tracing_subscriber::layer::SubscriberExt;
 /// terminal has to show up in the open window (spec §9.3).
 const STATE_CHANGED_EVENT: &str = "janus:state-changed";
 
+/// The menu bar's "Settings…" — the frontend navigates to the settings
+/// page.
+const OPEN_SETTINGS_EVENT: &str = "janus:open-settings";
+
+/// The menu bar's "Refresh SSH Config" — the frontend re-reads the hosts.
+const REFRESH_HOSTS_EVENT: &str = "janus:refresh-hosts";
+
 /// The id of the menu bar icon.
 const TRAY_ID: &str = "main";
 
@@ -247,14 +254,20 @@ pub fn run() {
 /// sits in. The app icon cannot be used for this: it is a coloured
 /// squircle, and as a template it would show up as a filled blob.
 ///
+/// The artwork is the Janus mark (two arcs facing each other around a
+/// dot), the same design the Swift app drew at runtime and the same one
+/// its app icon carries. It has to fill the canvas: macOS scales a status
+/// item to the height of the menu bar, so an icon that only fills half of
+/// its canvas ends up half the size of the one next to it.
+///
 /// The menu is what makes the icon worth clicking: a left click opens it.
+/// It lists the running tunnels at the top — the Swift app's popover had
+/// the same section, and a menu bar app has nowhere else to say "one of
+/// them is up".
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
     use tauri::tray::TrayIconBuilder;
 
-    let open = MenuItem::with_id(app, "open", "Open Janus SSH", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Janus SSH", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = build_menu(app.handle(), &[])?;
 
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(tauri::image::Image::from_bytes(include_bytes!(
@@ -268,7 +281,19 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
+            "settings" => {
+                show_main_window(app);
+                emit_to_frontend(app, OPEN_SETTINGS_EVENT);
+            }
+            "refresh" => emit_to_frontend(app, REFRESH_HOSTS_EVENT),
             "quit" => app.exit(0),
+            // The running tunnels are menu items of their own — their id
+            // carries the profile's uuid, and clicking one stops it.
+            id if id.starts_with(RUNNING_PREFIX) => {
+                if let Some(profile_id) = id.strip_prefix(RUNNING_PREFIX) {
+                    stop_tunnel(app, profile_id);
+                }
+            }
             _ => {}
         })
         .build(app)?;
@@ -278,8 +303,164 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     // and `build()` hands back the only one.
     app.manage(tray);
 
+    // The menu has to follow the tunnels: the running ones are listed in
+    // it. The engine's state changes on its own (an ssh dies, a reconnect
+    // is scheduled), so the menu is rebuilt when the list changes.
+    spawn_menu_watcher(app.handle().clone());
+
     tracing::info!("the menu bar icon was created");
     Ok(())
+}
+
+/// A running tunnel's menu item id — the profile's uuid behind this
+/// prefix.
+const RUNNING_PREFIX: &str = "running:";
+
+/// One running tunnel, as the menu shows it.
+struct RunningTunnel {
+    profile_id: String,
+    name: String,
+    state: String,
+}
+
+/// Build the tray menu.
+///
+/// The running tunnels come first — that is the one thing a menu bar app
+/// has to say at a glance. There is deliberately **no "Start All"**: it
+/// would start profiles that fight over the same local ports, and it was
+/// never used.
+fn build_menu(
+    app: &tauri::AppHandle,
+    running: &[RunningTunnel],
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
+
+    let mut running_items: Vec<MenuItem<tauri::Wry>> = Vec::new();
+    if running.is_empty() {
+        running_items.push(MenuItem::with_id(
+            app,
+            "no-running",
+            "No active tunnels",
+            false,
+            None::<&str>,
+        )?);
+    } else {
+        for tunnel in running {
+            // The bullet is the state — a native menu cannot colour a
+            // row, and macOS renders a leading dot as "here".
+            running_items.push(MenuItem::with_id(
+                app,
+                format!("{RUNNING_PREFIX}{}", tunnel.profile_id),
+                format!("● {}  ({})", tunnel.name, tunnel.state),
+                true,
+                None::<&str>,
+            )?);
+        }
+    }
+
+    let separator = PredefinedMenuItem::separator(app)?;
+    let open = MenuItem::with_id(app, "open", "Open Application", true, Some("CmdOrCtrl+1"))?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+Comma"))?;
+    let refresh = MenuItem::with_id(app, "refresh", "Refresh SSH Config", true, Some("CmdOrCtrl+R"))?;
+    let separator_end = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
+
+    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = Vec::new();
+    for item in &running_items {
+        items.push(item);
+    }
+    items.push(&separator);
+    items.push(&open);
+    items.push(&settings);
+    items.push(&refresh);
+    items.push(&separator_end);
+    items.push(&quit);
+
+    Menu::with_items(app, &items)
+}
+
+/// Rebuild the tray menu when the running tunnels change.
+///
+/// The engine owns the tunnel states, and they change on their own — an
+/// ssh exits, a reconnect is scheduled, a stop times out. Nothing tells
+/// the shell about it, so the list is polled; it is an in-memory map, so
+/// the poll is cheap.
+fn spawn_menu_watcher(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last: Option<Vec<(String, String)>> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+            let Some(tray) = app.tray_by_id(TRAY_ID) else {
+                return; // the app is going away
+            };
+            // The engine is not up yet on the first ticks.
+            let Some(state) = app.try_state::<ServicesContainer>() else {
+                continue;
+            };
+
+            let profiles = state.profile_service.read().await.list().await;
+            let tunnels = state.tunnel_service.list().await;
+
+            let running: Vec<RunningTunnel> = tunnels
+                .iter()
+                .filter(|t| t.state != crate::domain::TunnelState::Stopped)
+                .map(|t| RunningTunnel {
+                    profile_id: t.profile_id.to_string(),
+                    name: profiles
+                        .iter()
+                        .find(|p| p.id == t.profile_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| t.profile_id.to_string()),
+                    state: format!("{:?}", t.state),
+                })
+                .collect();
+
+            // Only rebuild when something actually changed — a new menu
+            // object on every tick would fight the one the user has open.
+            let summary: Vec<(String, String)> = running
+                .iter()
+                .map(|t| (t.profile_id.clone(), t.state.clone()))
+                .collect();
+            if last.as_ref() == Some(&summary) {
+                continue;
+            }
+            last = Some(summary);
+
+            match build_menu(&app, &running) {
+                Ok(menu) => {
+                    if let Err(e) = tray.set_menu(Some(menu)) {
+                        tracing::warn!(error = %e, "the menu bar menu could not be replaced");
+                    } else {
+                        tracing::info!(running = running.len(), "the menu bar menu was rebuilt");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "the menu bar menu could not be built"),
+            }
+        }
+    });
+}
+
+/// Stop one tunnel — the menu's running items stop the tunnel they name.
+fn stop_tunnel(app: &tauri::AppHandle, profile_id: &str) {
+    let handle = app.clone();
+    let profile_id = profile_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<ServicesContainer>();
+        let Ok(uuid) = uuid::Uuid::parse_str(&profile_id) else {
+            return;
+        };
+        if let Err(e) = state.tunnel_service.stop(uuid).await {
+            tracing::warn!(error = %e, "the tunnel did not stop");
+        }
+        emit_to_frontend(&handle, STATE_CHANGED_EVENT);
+    });
+}
+
+/// Tell the frontend something happened that it has to react to.
+fn emit_to_frontend(app: &tauri::AppHandle, event: &str) {
+    use tauri::Emitter;
+    let _ = app.emit(event, ());
 }
 
 /// Bring the main window to the front.

@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { qk } from "./keys";
 
 /**
@@ -10,6 +11,12 @@ import { qk } from "./keys";
  * the frontend through this event (spec §9.3).
  */
 export const STATE_CHANGED_EVENT = "janus:state-changed";
+
+/** The menu bar's "Settings…" — navigate to the settings page. */
+export const OPEN_SETTINGS_EVENT = "janus:open-settings";
+
+/** The menu bar's "Refresh SSH Config" — re-read the hosts. */
+export const REFRESH_HOSTS_EVENT = "janus:refresh-hosts";
 
 /**
  * Refresh the frontend when the engine changes state outside the frontend.
@@ -51,4 +58,56 @@ export function useEngineEvents(): void {
       unlisten?.();
     };
   }, [qc]);
+}
+
+/**
+ * React to the menu bar's commands.
+ *
+ * The tray menu lives in Rust — it belongs to the shell, not to the
+ * window — so the two things it cannot do itself (navigate the window,
+ * refetch a query) are handed to the frontend as events.
+ */
+export function useTrayCommands(): void {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    let unlistenSettings: (() => void) | undefined;
+    let unlistenHosts: (() => void) | undefined;
+    let cancelled = false;
+
+    listen(OPEN_SETTINGS_EVENT, () => {
+      void navigate("/settings");
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlistenSettings = fn;
+      })
+      .catch(() => {
+        // Not running inside Tauri (e.g. in tests) — nothing to listen to.
+      });
+
+    listen(REFRESH_HOSTS_EVENT, () => {
+      void qc.invalidateQueries({ queryKey: qk.hosts.all });
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlistenHosts = fn;
+      })
+      .catch(() => {
+        // Same as above.
+      });
+
+    return () => {
+      cancelled = true;
+      unlistenSettings?.();
+      unlistenHosts?.();
+    };
+  }, [qc, navigate]);
 }
