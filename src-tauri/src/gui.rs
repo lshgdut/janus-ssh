@@ -27,6 +27,91 @@ const REFRESH_HOSTS_EVENT: &str = "janus:refresh-hosts";
 /// The id of the menu bar icon.
 const TRAY_ID: &str = "main";
 
+/// The window close policy of the shell.
+///
+/// `general.quit_on_window_close` decides what closing the window does:
+/// quit the app (the tunnels go with it), or hide the window and leave
+/// the app running in the menu bar.
+///
+/// The policy lives in the app's state because the close request is
+/// handled on the event loop's thread — a place where the async
+/// settings service cannot be awaited. The setting is mirrored here
+/// whenever the settings change (see [`apply_shell_settings`]).
+#[derive(Clone, Default)]
+struct ClosePolicy(Arc<AtomicBool>);
+
+impl ClosePolicy {
+    /// Whether closing the window quits the app.
+    fn quit_on_window_close(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Follow the setting.
+    fn set(&self, quit_on_window_close: bool) {
+        self.0.store(quit_on_window_close, Ordering::Relaxed);
+        tracing::info!(
+            quit_on_window_close,
+            "the window close behaviour follows the setting"
+        );
+    }
+}
+
+/// What closing a window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    /// The app quits — the window closes, and the app goes with it.
+    Quit,
+    /// The window is hidden and the app keeps running in the menu bar.
+    Hide,
+}
+
+/// The action a window close request gets, from the setting.
+///
+/// **Checked** (`quit_on_window_close`) the app quits; **unchecked** the
+/// window is hidden and the app lives on.
+fn close_action(quit_on_window_close: bool) -> CloseAction {
+    if quit_on_window_close {
+        CloseAction::Quit
+    } else {
+        CloseAction::Hide
+    }
+}
+
+/// Handle a window close request.
+///
+/// The setting decides what it does:
+///
+/// - **Quit** — the close goes through. The window is destroyed, and
+///   the last window destroyed is what ends the event loop: the app
+///   quits, and the tunnels go with it (the `Exit` event stops them).
+/// - **Hide** — the close is prevented and the window is hidden. The
+///   app lives on in the menu bar; the icon brings the window back.
+fn on_close_requested<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    api: &tauri::CloseRequestApi,
+) {
+    // No policy means no decision was made yet — the app stays alive,
+    // which is what the setting says by default.
+    let quit = app
+        .try_state::<ClosePolicy>()
+        .map(|policy| policy.quit_on_window_close())
+        .unwrap_or(false);
+
+    match close_action(quit) {
+        CloseAction::Quit => {}
+        CloseAction::Hide => {
+            api.prevent_close();
+            if let Some(window) = app.get_webview_window(label) {
+                if let Err(e) = window.hide() {
+                    tracing::warn!(error = %e, "the window could not be hidden");
+                }
+            }
+            tracing::info!("the window was closed and the app keeps running");
+        }
+    }
+}
+
 /// Entry point for the GUI role — wires the Tauri shell around the engine.
 pub fn run() {
     // Logging.
@@ -133,6 +218,11 @@ pub fn run() {
             let app_data_dir = app_paths::app_data_dir();
             tracing::info!(app_data_dir = %app_data_dir.display(), "starting janus-ssh");
 
+            // The window close policy lives in the app's state — the
+            // close request is handled where the settings service cannot
+            // be awaited. The setting fills it in below.
+            app.manage(ClosePolicy::default());
+
             let services = tauri::async_runtime::block_on(engine::bootstrap(&app_data_dir))
                 .expect("failed to bootstrap services");
 
@@ -169,7 +259,7 @@ pub fn run() {
             // The icon itself was built before the app started (the setup
             // hook runs on the event loop's first tick, after `build`),
             // so it is already there — only the visibility is left.
-            tauri::async_runtime::block_on(apply_tray_visibility(
+            tauri::async_runtime::block_on(apply_shell_settings(
                 app.handle(),
                 &services,
             ));
@@ -226,7 +316,23 @@ pub fn run() {
         tracing::error!(error = %e, "the menu bar icon could not be created");
     }
 
-    app.run(move |app, event| {
+    app.run(move |app, event| match event {
+        // **The window close request.** The setting decides what it does:
+        // quit the app, or hide the window and leave the app running in
+        // the menu bar.
+        //
+        // Without this the close goes through, the last window is
+        // destroyed, and the runtime ends the event loop — the app
+        // quits, whatever `quit_on_window_close` says.
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { api, .. },
+            ..
+        } => on_close_requested(app, &label, &api),
+        // The Dock icon: the app was activated with no visible window —
+        // the window was closed, not the app. Bring it back.
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => show_main_window(app),
         // `Exit` is the "the app is really going away" event.
         // `ExitRequested` is **not** the place for the cleanup: it can be
         // prevented (`api.prevent_exit()`), and a registration that is
@@ -236,7 +342,7 @@ pub fn run() {
         // A process that is killed outright never gets here — the
         // registration it leaves behind is stale, and the next CLI probe
         // removes it (spec §7.2).
-        if matches!(event, tauri::RunEvent::Exit) {
+        tauri::RunEvent::Exit => {
             remove_engine_registration(&run_dir);
             // **The tunnels go with the app.** They are its children: an
             // ssh that stays alive after the app is gone keeps the local
@@ -244,6 +350,7 @@ pub fn run() {
             // nobody owns. (Spec §11 R1: the tunnels die with the GUI.)
             stop_the_tunnels(app);
         }
+        _ => {}
     });
 }
 
@@ -473,16 +580,26 @@ fn show_main_window(app: &tauri::AppHandle) {
     let _ = window.set_focus();
 }
 
+/// The shell's reactions to the settings.
+///
+/// Two of them are shell concerns — the service knows nothing about
+/// them: the menu bar icon's visibility, and what closing the window
+/// does.
+async fn apply_shell_settings(app: &tauri::AppHandle, services: &ServicesContainer) {
+    let settings = services.settings_service.read().await.get().await;
+    apply_tray_visibility(app, settings.general.show_menu_bar_icon);
+    apply_close_behavior(app, settings.general.quit_on_window_close);
+}
+
 /// The menu bar icon follows `general.show_menu_bar_icon`.
 ///
 /// The setting was there from the start and did nothing: the icon was
 /// always there, whatever the setting said.
-async fn apply_tray_visibility(app: &tauri::AppHandle, services: &ServicesContainer) {
+fn apply_tray_visibility(app: &tauri::AppHandle, visible: bool) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         tracing::warn!("the menu bar icon was not found");
         return;
     };
-    let visible = services.settings_service.read().await.get().await.general.show_menu_bar_icon;
     if let Err(e) = tray.set_visible(visible) {
         tracing::warn!(error = %e, "the menu bar icon's visibility could not be changed");
     } else {
@@ -490,11 +607,23 @@ async fn apply_tray_visibility(app: &tauri::AppHandle, services: &ServicesContai
     }
 }
 
-/// `update_settings`, plus the one thing the shell has to know about.
+/// The window close behaviour follows `general.quit_on_window_close`.
+///
+/// **Checked** it means: closing the window quits the app, and the
+/// tunnels go with it. **Unchecked** it means: closing the window hides
+/// it and the app keeps running in the menu bar.
+fn apply_close_behavior(app: &tauri::AppHandle, quit_on_window_close: bool) {
+    match app.try_state::<ClosePolicy>() {
+        Some(policy) => policy.set(quit_on_window_close),
+        None => tracing::warn!("the window close policy is not managed"),
+    }
+}
+
+/// `update_settings`, plus the things the shell has to know about.
 ///
 /// The command itself is a thin wrapper over the service — this adds the
-/// menu bar icon's visibility, which is a shell concern and not the
-/// service's business.
+/// menu bar icon's visibility and the window close behaviour, which are
+/// shell concerns and not the service's business.
 #[tauri::command]
 async fn update_settings(
     state: tauri::State<'_, ServicesContainer>,
@@ -504,7 +633,7 @@ async fn update_settings(
     commands::api::update_settings(state.inner(), settings)
         .await
         .map_err(|e| e.to_string())?;
-    apply_tray_visibility(&app, state.inner()).await;
+    apply_shell_settings(&app, state.inner()).await;
     Ok(())
 }
 
@@ -560,7 +689,7 @@ async fn spawn_ipc_server(
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(state) = handle.try_state::<ServicesContainer>() {
-                        apply_tray_visibility(&handle, state.inner()).await;
+                        apply_shell_settings(&handle, state.inner()).await;
                     }
                 });
             }
@@ -679,5 +808,171 @@ mod tests {
         let mut writer = FileWriter::none();
 
         writer.write_all(b"anything\n").unwrap();
+    }
+
+    /// The setting decides what closing the window does.
+    ///
+    /// This is the regression guard for the bug the setting was born
+    /// with: it was stored, shown in the settings page and settable from
+    /// the CLI — and nothing ever read it, so closing the window always
+    /// quit the app.
+    #[test]
+    fn the_close_action_follows_the_setting() {
+        assert_eq!(close_action(true), CloseAction::Quit);
+        assert_eq!(close_action(false), CloseAction::Hide);
+    }
+
+    /// The mirror the close handler reads is the setting, not a
+    /// hardcoded value.
+    #[test]
+    fn the_close_behaviour_mirror_follows_the_setting() {
+        let policy = ClosePolicy::default();
+
+        policy.set(true);
+        assert!(policy.quit_on_window_close());
+        assert_eq!(
+            close_action(policy.quit_on_window_close()),
+            CloseAction::Quit
+        );
+
+        policy.set(false);
+        assert!(!policy.quit_on_window_close());
+        assert_eq!(
+            close_action(policy.quit_on_window_close()),
+            CloseAction::Hide
+        );
+    }
+
+    /// What closing the main window did.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct CloseOutcome {
+        /// The close request reached the shell.
+        requested: bool,
+        /// The app was asked to quit — the last window was destroyed.
+        quit: bool,
+    }
+
+    /// What the mock app's event loop reported.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        /// The event loop is running.
+        Ready,
+        /// The close request reached the shell.
+        CloseRequested,
+        /// The app was asked to quit.
+        ExitRequested,
+    }
+
+    /// Close the main window of a mock app and report what happened.
+    ///
+    /// The mock runtime behaves like the real one here: a close request
+    /// that is not prevented destroys the window, and the last window
+    /// destroyed asks the app to quit. That ask is what "the app
+    /// quits" means — the event loop ends when it is not prevented.
+    fn close_the_main_window(quit_on_window_close: bool) -> CloseOutcome {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let app = mock_builder()
+            .build(mock_context(noop_assets()))
+            .expect("the mock app could not be built");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("the mock window could not be built");
+
+        // The policy the shell would have read out of the settings.
+        let policy = ClosePolicy::default();
+        policy.set(quit_on_window_close);
+        app.manage(policy.clone());
+
+        // The mock runtime's event loop runs in its own thread: it only
+        // ends when the app exits, and a test that waits for that would
+        // hang when the app is supposed to stay alive.
+        let (tx, rx) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            app.run(move |app, event| match event {
+                tauri::RunEvent::Ready => {
+                    let _ = tx.send(Step::Ready);
+                }
+                tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::CloseRequested { api, .. },
+                    ..
+                } => {
+                    on_close_requested(app, &label, &api);
+                    let _ = tx.send(Step::CloseRequested);
+                }
+                tauri::RunEvent::ExitRequested { .. } => {
+                    let _ = tx.send(Step::ExitRequested);
+                }
+                _ => {}
+            });
+        });
+
+        // The runtime only queues window messages once its loop runs, so
+        // the close waits for it. The wait is bounded: a test that hangs
+        // is worse than a test that fails.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(Step::Ready),
+            "the mock app did not start"
+        );
+
+        // The close request the red button produces.
+        window.close().expect("the close request could not be sent");
+
+        let mut outcome = CloseOutcome::default();
+        // The close request reaches the shell. The mock runtime sleeps a
+        // second per iteration, so the waits are generous.
+        if let Ok(Step::CloseRequested) = rx.recv_timeout(Duration::from_secs(10)) {
+            outcome.requested = true;
+        }
+        // Did the app ask to quit? It only does when the window was
+        // really closed.
+        if let Ok(Step::ExitRequested) = rx.recv_timeout(Duration::from_secs(2)) {
+            outcome.quit = true;
+        }
+
+        // The app is still running in the "hide" case — the mock's loop
+        // only ends when the app exits, so the window is destroyed to
+        // let it finish.
+        if !outcome.quit {
+            let _ = window.destroy();
+        }
+        let _ = runner.join();
+
+        outcome
+    }
+
+    /// Closing the window must not take the app down when the setting
+    /// says so — the window goes away, the app lives on in the menu
+    /// bar.
+    ///
+    /// This is the regression guard for the bug the setting was born
+    /// with: it was stored, shown in the settings page and settable from
+    /// the CLI — and nothing ever read it, so closing the window always
+    /// quit the app.
+    #[test]
+    fn closing_the_window_keeps_the_app_alive_when_the_setting_is_off() {
+        let outcome = close_the_main_window(false);
+
+        assert!(outcome.requested, "the close request never reached the shell");
+        assert!(
+            !outcome.quit,
+            "closing the window asked the app to quit, whatever the setting said"
+        );
+    }
+
+    /// Checked, the close goes through and the app quits with it.
+    #[test]
+    fn closing_the_window_quits_the_app_when_the_setting_is_on() {
+        let outcome = close_the_main_window(true);
+
+        assert!(outcome.requested, "the close request never reached the shell");
+        assert!(
+            outcome.quit,
+            "closing the window did not ask the app to quit"
+        );
     }
 }

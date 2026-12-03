@@ -22,7 +22,11 @@ required-features = ["gui"]
 tauri-build = { version = "2.0", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2.1", features = ["tray-icon", "macos-private-api", "image-png"], optional = true }
+# `test` — the mock runtime the window close tests run on. It is an empty
+# feature in `tauri` (it only gates the `tauri::test` module), and the
+# crate itself is optional: `--no-default-features` does not build it, so
+# the headless CI job is unaffected.
+tauri = { version = "2.1", features = ["tray-icon", "macos-private-api", "image-png", "test"], optional = true }
 tauri-plugin-log = { version = "2.0", optional = true }
 tauri-plugin-os = { version = "2.0", optional = true }
 tauri-plugin-process = { version = "2.0", optional = true }
