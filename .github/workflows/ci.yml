@@ -121,3 +121,13 @@ jobs:
         run: pnpm tauri build --bundles app,dmg
         env:
           NO_STRIP: true
+
+      - name: Run the shell tests
+        # The `gui` feature — the Tauri shell — is not built by the
+        # headless rust job, so the shell's own tests (the window close
+        # behaviour, among others) only run here. `--lib` is enough: the
+        # engine tests are the headless job's business.
+        working-directory: src-tauri
+        env:
+          CARGO_TERM_COLOR: always
+        run: cargo test --locked --no-default-features --features gui --lib

@@ -335,7 +335,9 @@ user stopped this" is wrong.
 feature. CI's rust job runs `cargo test --locked --no-default-features`
 (the Tauri dependency tree needs `libwebkit2gtk-4.1-dev`, which the
 ubuntu runner lacks), so those modules are only compiled by the macOS
-`tauri build` job.
+job — its `tauri build` step, and the
+`cargo test --locked --no-default-features --features gui --lib` step
+that runs the shell's own tests.
 
 **Impact.** A change that breaks `commands/*` is caught by the macOS job,
 not by the rust job. Both jobs have to be watched.
