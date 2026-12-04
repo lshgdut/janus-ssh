@@ -118,9 +118,15 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Build Tauri app
-        run: pnpm tauri build --bundles app,dmg
+        run: pnpm tauri build --bundles app
         env:
           NO_STRIP: true
+
+      - name: Build the disk image
+        # The APFS image the release ships (scripts/make-dmg.sh). It is
+        # built here too, so a broken script fails CI instead of the
+        # release.
+        run: make dmg
 
       - name: Run the shell tests
         # The `gui` feature — the Tauri shell — is not built by the

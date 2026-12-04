@@ -80,7 +80,9 @@ jobs:
         # A manual run (workflow_dispatch) on a branch: build it, publish
         # nothing. Only a tag publishes.
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        run: pnpm tauri build --bundles app,dmg
+        run: |
+          pnpm tauri build --bundles app
+          make dmg
 
       - name: Build + Sign + Notarize + Publish
         if: startsWith(github.ref, 'refs/tags/')
@@ -92,4 +94,31 @@ jobs:
           releaseName: ${{ github.ref_name }}
           releaseBody: |
             See [CHANGELOG.md](https://github.com/lshgdut/janus-ssh/blob/${{ github.ref_name }}/CHANGELOG.md) for what changed.
-          args: --bundles app,dmg
+          # The disk image is built below, not here: the action signs and
+          # notarizes the app, and the image has to carry *that* app.
+          args: --bundles app
+
+      - name: Build the disk image
+        # **After** the action: it has signed, notarized and stapled the
+        # app in the bundle directory, and that is the app the image
+        # carries. A disk image is signed as a whole and Gatekeeper
+        # looks at the app inside it, so the order matters.
+        #
+        # The image is APFS. The Tauri bundler only makes HFS+ ones,
+        # and HFS+ disk images do not mount on macOS 26.4 — see
+        # scripts/make-dmg.sh for the whole story.
+        if: startsWith(github.ref, 'refs/tags/')
+        run: make dmg
+
+      - name: Upload the disk image
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DMG="$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -1)"
+          if [ -z "$DMG" ]; then
+            echo "❌ no disk image was built"
+            exit 1
+          fi
+          echo "==> Uploading $DMG"
+          gh release upload "${{ github.ref_name }}" "$DMG" --clobber
