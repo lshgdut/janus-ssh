@@ -40,7 +40,7 @@ CARGO_IN := cd $(TAURI_DIR) && $(CARGO)
 $(DIST)/index.html: $(FRONTEND_SOURCES)
 	$(PNPM) build
 
-.PHONY: help doctor install dev dev-web run build build-web build-rust \
+.PHONY: help doctor install dev dev-web run build build-web build-rust dmg \
         test test-rust test-web test-watch coverage \
         install-app \
         lint lint-web lint-rust check fmt fmt-check \
@@ -80,7 +80,7 @@ run: $(DIST)/index.html ## Run the app from a debug build (no hot reload)
 
 ##@ Build
 
-build: build-web ## Build the release app bundle (.app / .dmg)
+build: build-web ## Build the release app bundle (.app)
 	$(PNPM) tauri:build
 
 build-web: ## Build the frontend (tsc --noEmit && vite build)
@@ -88,6 +88,9 @@ build-web: ## Build the frontend (tsc --noEmit && vite build)
 
 build-rust: $(DIST)/index.html ## Build the Rust binary in release mode
 	$(CARGO_IN) build --release
+
+dmg: ## Build the distributable disk image (APFS — the .dmg people download)
+	@bash scripts/make-dmg.sh
 
 install-app: build ## Install the built app into /Applications (macOS)
 	@if [ "$$(uname -s)" != "Darwin" ]; then \
@@ -161,7 +164,8 @@ ci-app: ## CI job 3 — the Tauri bundle (macOS only)
 	@if [ "$$(uname -s)" != "Darwin" ]; then \
 		echo "the bundle job only runs on macOS — skipping"; \
 	else \
-		$(PNPM) tauri build --bundles app,dmg; \
+		$(PNPM) tauri build --bundles app; \
+		$(MAKE) dmg; \
 	fi
 
 ##@ The CLI
@@ -179,7 +183,8 @@ bump: ## Bump the version — make bump [VERSION=0.4.1] (patch bump when omitted
 
 release: ## Bump the version and build the bundles — make release [VERSION=0.4.1]
 	@bash scripts/release.sh bump $(VERSION)
-	$(PNPM) tauri build --bundles app,dmg
+	$(PNPM) tauri:build
+	@bash scripts/make-dmg.sh
 	@echo ""
 	@echo "Artifacts:"
 	@find $(TAURI_DIR)/target/release/bundle -maxdepth 2 \( -name '*.app' -o -name '*.dmg' \) 2>/dev/null

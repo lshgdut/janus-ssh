@@ -162,7 +162,8 @@ Every command below is also a `make` target — `make help` lists them all.
 |---|---|
 | `make install` | install the frontend dependencies (frozen lockfile, like CI) |
 | `make dev` | run the app with hot reload (Vite + Rust) |
-| `make build` | build the release app bundle (.app / .dmg) |
+| `make build` | build the release app bundle (.app) |
+| `make dmg` | build the distributable disk image (the .dmg people download) |
 | `make test` | the Rust tests and the frontend tests |
 | `make test-rust` | the Rust tests only (headless — no Tauri, no webkit) |
 | `make lint` | typecheck the frontend and lint the Rust |
@@ -183,6 +184,9 @@ pnpm tauri:dev
 
 # Build release binary
 pnpm tauri:build
+
+# Build the disk image (the .dmg the release ships)
+make dmg
 
 # Run Rust tests
 cd src-tauri && cargo test --no-default-features
@@ -242,7 +246,6 @@ make tag                     # tag the current commit as v<version>
 make changelog               # regenerate CHANGELOG.md from the commit history
 git push origin v0.4.1       # → the release workflow builds and publishes
 ```
-
 `make release` does the bump **and** the build in one go, so the release
 itself is three commands:
 
@@ -267,6 +270,21 @@ and the sources agree, builds the bundles, signs and notarizes them, and
 publishes them as a GitHub release. Signing is optional — without the
 Apple secrets the bundle is unsigned, which is what a local `make release`
 produces. The secrets it wants are listed at the top of the workflow.
+
+**The disk image is APFS, and it is built by `scripts/make-dmg.sh` rather
+than by the Tauri bundler.** The bundler makes its image with create-dmg,
+whose default filesystem is HFS+ — and Tauri v2's `DmgConfig` has no way
+to say otherwise. HFS+ disk images are on their way out: the macOS 26.4
+betas broke `fsck_hfs` badly enough that HFS+ images would not mount at
+all ("no mountable file systems"), and the fix only landed in 26.4 beta
+2. The price of APFS is macOS 10.13 instead of 10.12 — a fair trade for
+an app that needs macOS 11.
+
+The image is built **after** the app is signed and notarized, because a
+disk image is signed as a whole and Gatekeeper looks at the app inside
+it. `make dmg` therefore never builds the app: it uses the one in
+`src-tauri/target/release/bundle/macos/`, and `make build` is what puts
+it there.
 
 
 ## Data locations
