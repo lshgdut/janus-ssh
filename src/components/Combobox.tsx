@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { fieldClass } from "@/components/ui/input";
+import { cn } from "@/lib/utils/cn";
 
 interface ComboboxProps {
   id?: string;
@@ -99,10 +101,7 @@ export function Combobox({
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
-        className={
-          className ??
-          "border border-border rounded px-3 py-2 bg-background w-full"
-        }
+        className={cn(fieldClass, "h-control", className)}
       />
 
       {open && (
@@ -110,10 +109,10 @@ export function Combobox({
           id={listId}
           role="listbox"
           data-testid={id ? `${id}-listbox` : undefined}
-          className="absolute z-20 mt-1 w-full max-h-56 overflow-y-auto rounded-md border border-border bg-card shadow-lg"
+          className="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-panel border border-border bg-surface p-1 shadow-v7-md"
         >
           {filtered.length === 0 && (
-            <li className="px-3 py-2 text-sm text-muted-foreground">
+            <li className="px-2 py-1.5 text-body text-fg-3">
               {emptyLabel ?? "—"}
             </li>
           )}
@@ -129,11 +128,12 @@ export function Combobox({
                 event.preventDefault();
                 pick(option);
               }}
-              className={
+              className={cn(
+                "flex h-[30px] cursor-pointer items-center rounded-control px-2 text-body",
                 index === active
-                  ? "px-3 py-2 text-sm cursor-pointer bg-accent text-accent-foreground"
-                  : "px-3 py-2 text-sm cursor-pointer hover:bg-accent/60"
-              }
+                  ? "bg-subtle text-fg-1"
+                  : "text-fg-1 hover:bg-subtle"
+              )}
             >
               {option}
             </li>

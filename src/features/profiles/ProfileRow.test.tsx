@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
 import { i18n } from "@/i18n";
@@ -108,7 +108,7 @@ describe("ProfileRow", () => {
     expect(screen.getByRole("button", { name: /start/i })).toBeEnabled();
   });
 
-  it("marks the whole item with the state's colour, not just the badge", () => {
+  it("marks the whole item with the state's colour, not just the chip", () => {
     render(
       wrap(
         <ProfileRow
@@ -120,8 +120,48 @@ describe("ProfileRow", () => {
       )
     );
     const row = screen.getByTestId(`profile-row-${profile.id}`);
-    expect(row.className).toContain("border-green-500/60");
-    expect(row.querySelector(".bg-green-500")).not.toBeNull();
+    expect(row.className).toContain("border-success");
+    expect(row.className).toContain("bg-success-soft");
+  });
+
+  it("only outlines a tunnel that is on its way in or out", () => {
+    // A card is tinted for the state it is in, not for one it is leaving —
+    // a transitional tunnel gets the outline and nothing else.
+    render(
+      wrap(
+        <ProfileRow
+          profile={profile}
+          state="Starting"
+          onStart={() => {}}
+          onStop={() => {}}
+        />
+      )
+    );
+    const row = screen.getByTestId(`profile-row-${profile.id}`);
+    expect(row.className).toContain("border-warning");
+    expect(row.className).toContain("bg-surface");
+  });
+
+  it("asks before deleting, and deletes only once confirmed", async () => {
+    const onDelete = vi.fn();
+    render(
+      wrap(
+        <ProfileRow
+          profile={profile}
+          onStart={() => {}}
+          onStop={() => {}}
+          onDelete={onDelete}
+        />
+      )
+    );
+    await userEvent.click(screen.getByRole("button", { name: /^delete$/i }));
+    expect(onDelete).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: /^delete$/i })
+    );
+    expect(onDelete).toHaveBeenCalledWith(profile.id);
   });
 
   it("keeps Stop enabled in the Error state — the ssh may still be alive", () => {

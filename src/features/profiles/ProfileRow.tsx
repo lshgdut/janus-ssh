@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { Copy, Pencil, Play, Square, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import { Chip, type ChipProps } from "@/components/ui/chip";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { HoverTip } from "@/components/ui/hover-tip";
 import type { Profile, TunnelState } from "@/lib/schemas";
 
 interface Props {
@@ -27,41 +31,33 @@ const ACTIVE: TunnelState[] = [
 /** The states in which a start would be refused by the engine. */
 const BUSY: TunnelState[] = ["Running", "Starting", "Reconnecting", "Stopping"];
 
-const BADGE: Record<TunnelState, string> = {
-  Stopped: "bg-muted text-muted-foreground",
-  Starting: "bg-amber-500/20 text-amber-600",
-  Running: "bg-green-500/20 text-green-600",
-  Reconnecting: "bg-amber-500/20 text-amber-600",
-  Stopping: "bg-amber-500/20 text-amber-600",
-  Error: "bg-destructive/20 text-destructive",
+/** The state as a chip: soft background, matching text colour. */
+const CHIP: Record<TunnelState, ChipProps["tone"]> = {
+  Stopped: "neutral",
+  Starting: "warning",
+  Running: "success",
+  Reconnecting: "warning",
+  Stopping: "warning",
+  Error: "danger",
 };
 
 /**
- * The border of the whole item.
+ * The frame of the whole card.
  *
- * A badge in the corner is easy to miss — the row is mostly empty space,
- * and the eye goes to the name. **The state marks the whole item**: the
- * border of the card takes the state's colour, and a bar down its left
- * edge repeats it. Only one border-colour class is ever applied, so the
- * two cannot fight over the same property.
+ * A chip in the corner is easy to miss — the card is mostly empty space and
+ * the eye goes to the name. **The state marks the whole card**: the running
+ * one takes the success tint and outline, the way the design system marks
+ * the card that is currently in effect; a transitional or failed tunnel
+ * only takes the outline, so a card is never tinted for a state the user is
+ * about to leave.
  */
 const FRAME: Record<TunnelState, string> = {
-  Stopped: "border-border",
-  Starting: "border-amber-500/60",
-  Running: "border-green-500/60",
-  Reconnecting: "border-amber-500/60",
-  Stopping: "border-amber-500/60",
-  Error: "border-destructive",
-};
-
-/** The bar down the left edge — the same colour as the border. */
-const BAR: Record<TunnelState, string> = {
-  Stopped: "bg-transparent",
-  Starting: "bg-amber-500",
-  Running: "bg-green-500",
-  Reconnecting: "bg-amber-500",
-  Stopping: "bg-amber-500",
-  Error: "bg-destructive",
+  Stopped: "border-border bg-surface",
+  Starting: "border-warning bg-surface",
+  Running: "border-success bg-success-soft",
+  Reconnecting: "border-warning bg-surface",
+  Stopping: "border-warning bg-surface",
+  Error: "border-danger bg-surface",
 };
 
 export function ProfileRow({
@@ -82,94 +78,103 @@ export function ProfileRow({
   return (
     <div
       data-testid={`profile-row-${profile.id}`}
-      className={`rounded border bg-card overflow-hidden ${FRAME[current]}`}
+      className={`flex min-h-card items-center gap-3 rounded-panel border px-3 py-card-y transition-[border-color,box-shadow] hover:shadow-v7-sm ${FRAME[current]}`}
     >
-      <div className="flex">
-        <div className={`w-1 shrink-0 ${BAR[current]}`} aria-hidden="true" />
-        <div className="flex-1 p-4 flex items-center justify-between gap-2">
-          <div>
-            <h3 className="font-medium">{profile.name}</h3>
-            <p className="text-sm text-muted-foreground">@{profile.ssh_host_alias}</p>
-          </div>
-          <div className="flex items-center gap-2">
-            <span
-              data-testid={`profile-state-${profile.id}`}
-              className={`px-2 py-1 rounded text-xs ${BADGE[current]}`}
-            >
-              {t(`tunnel.state.${current}`)}
-            </span>
-            <button
-              onClick={() => onStart(profile.id)}
-              // Starting a tunnel that is already up is refused by the
-              // engine — the button says so instead of failing afterwards.
-              disabled={busy}
-              className="px-3 py-1 bg-green-600 text-white rounded text-sm flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Play size={14} /> {t("profiles.start")}
-            </button>
-            <button
-              onClick={() => onStop(profile.id)}
-              // "Error" counts as active: the ssh process may still be
-              // alive after a failed start, and stopping is how it is
-            // cleaned up.
-            disabled={!active}
-            className="px-3 py-1 bg-red-600 text-white rounded text-sm flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Square size={14} /> {t("profiles.stop")}
-          </button>
-          {onEdit && (
-            <button
-              onClick={() => onEdit(profile)}
-              aria-label={t("profiles.editAction")}
-              title={t("profiles.editAction")}
-              className="p-2 rounded hover:bg-accent"
-            >
-              <Pencil size={16} />
-            </button>
-          )}
-          {onDuplicate && (
-            <button
-              onClick={() => onDuplicate(profile.id)}
-              aria-label={t("profiles.duplicateAction")}
-              title={t("profiles.duplicateAction")}
-              className="p-2 rounded hover:bg-accent"
-            >
-              <Copy size={16} />
-            </button>
-          )}
-          {onDelete && !confirmingDelete && (
-            <button
-              onClick={() => setConfirmingDelete(true)}
-              aria-label={t("profiles.deleteAction")}
-              title={t("profiles.deleteAction")}
-              className="p-2 rounded hover:bg-destructive/10 text-destructive"
-            >
-              <Trash2 size={16} />
-            </button>
-          )}
-          </div>
-        </div>
+      <div className="min-w-0 flex-1">
+        <h3 className="truncate text-strong text-fg-1">{profile.name}</h3>
+        <p className="mt-0.5 truncate text-caption text-fg-2">
+          @{profile.ssh_host_alias}
+        </p>
       </div>
 
-      {confirmingDelete && onDelete && (
-        <div className="flex items-center gap-2 px-4 pb-3 text-sm">
-          <span>{t("profiles.deleteConfirm")}</span>
-          <button
-            onClick={() => {
-              setConfirmingDelete(false);
-              onDelete(profile.id);
-            }}
-            className="px-2 py-1 bg-destructive text-destructive-foreground rounded text-xs"
+      <Chip
+        tone={CHIP[current]}
+        dot={current !== "Stopped"}
+        data-testid={`profile-state-${profile.id}`}
+      >
+        {t(`tunnel.state.${current}`)}
+      </Chip>
+
+      <div className="flex shrink-0 items-center gap-0.5">
+        <HoverTip content={t("profiles.start")}>
+          <Button
+            variant="quiet"
+            size="icon-compact"
+            onClick={() => onStart(profile.id)}
+            aria-label={t("profiles.start")}
+            // Starting a tunnel that is already up is refused by the
+            // engine — the button says so instead of failing afterwards.
+            disabled={busy}
           >
-            {t("profiles.deleteYes")}
-          </button>
-          <button
-            onClick={() => setConfirmingDelete(false)}
-            className="px-2 py-1 border border-border rounded text-xs"
+            <Play size={16} strokeWidth={1.75} />
+          </Button>
+        </HoverTip>
+        <HoverTip content={t("profiles.stop")}>
+          <Button
+            variant="quiet"
+            size="icon-compact"
+            onClick={() => onStop(profile.id)}
+            aria-label={t("profiles.stop")}
+            // "Error" counts as active: the ssh process may still be
+            // alive after a failed start, and stopping is how it is
+            // cleaned up.
+            disabled={!active}
           >
-            {t("profiles.deleteNo")}
-          </button>
-        </div>
+            <Square size={16} strokeWidth={1.75} />
+          </Button>
+        </HoverTip>
+        {onEdit && (
+          <HoverTip content={t("profiles.editAction")}>
+            <Button
+              variant="quiet"
+              size="icon-compact"
+              onClick={() => onEdit(profile)}
+              aria-label={t("profiles.editAction")}
+            >
+              <Pencil size={16} strokeWidth={1.75} />
+            </Button>
+          </HoverTip>
+        )}
+        {onDuplicate && (
+          <HoverTip content={t("profiles.duplicateAction")}>
+            <Button
+              variant="quiet"
+              size="icon-compact"
+              onClick={() => onDuplicate(profile.id)}
+              aria-label={t("profiles.duplicateAction")}
+            >
+              <Copy size={16} strokeWidth={1.75} />
+            </Button>
+          </HoverTip>
+        )}
+        {onDelete && (
+          <HoverTip content={t("profiles.deleteAction")}>
+            <Button
+              variant="quiet"
+              size="icon-compact"
+              onClick={() => setConfirmingDelete(true)}
+              aria-label={t("profiles.deleteAction")}
+              className="hover:bg-danger-soft hover:text-danger-text"
+            >
+              <Trash2 size={16} strokeWidth={1.75} />
+            </Button>
+          </HoverTip>
+        )}
+      </div>
+
+      {onDelete && (
+        <ConfirmDialog
+          open={confirmingDelete}
+          title={t("profiles.deleteConfirm")}
+          message={t("profiles.deleteWarning", { name: profile.name })}
+          confirmText={t("profiles.deleteYes")}
+          cancelText={t("profiles.deleteNo")}
+          onConfirm={() => {
+            setConfirmingDelete(false);
+            onDelete(profile.id);
+          }}
+          onCancel={() => setConfirmingDelete(false)}
+        />
       )}
     </div>
   );

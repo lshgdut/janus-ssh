@@ -1,26 +1,24 @@
 import { useTranslation } from "react-i18next";
+import { Notice } from "@/components/ui/notice";
 
 interface Props {
   error: Error | null;
   onDismiss: () => void;
 }
 
+/** A failed load, as a notice bar: soft danger background, icon, no
+ *  coloured left border. */
 export function ErrorBanner({ error, onDismiss }: Props) {
   const { t } = useTranslation();
   if (!error) return null;
   return (
-    <div
+    <Notice
       role="alert"
-      className="m-4 p-3 bg-destructive/10 border border-destructive text-destructive rounded flex items-start justify-between"
-    >
-      <span>{error.message}</span>
-      <button
-        onClick={onDismiss}
-        aria-label={t("common.dismiss")}
-        className="ml-2 underline"
-      >
-        ×
-      </button>
-    </div>
+      tone="danger"
+      title={error.message}
+      onDismiss={onDismiss}
+      dismissLabel={t("common.dismiss")}
+      className="mb-4"
+    />
   );
 }

@@ -20,4 +20,27 @@ if (!window.matchMedia) {
   });
 }
 
+/*
+ * Radix overlays (dialog, drawer, tooltip, select) reach for DOM APIs jsdom
+ * does not have. Without these stubs they throw on open — the drawer, the
+ * delete confirmation and the settings selects would all be untestable.
+ */
+if (!globalThis.ResizeObserver) {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
+
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = vi.fn();
+}
+
+if (!Element.prototype.hasPointerCapture) {
+  Element.prototype.hasPointerCapture = vi.fn(() => false);
+  Element.prototype.setPointerCapture = vi.fn();
+  Element.prototype.releasePointerCapture = vi.fn();
+}
+
 afterEach(() => cleanup());

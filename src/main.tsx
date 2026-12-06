@@ -4,7 +4,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { I18nextProvider } from "react-i18next";
 import App from "./App";
 import { i18n } from "./i18n";
+import { initializeInputModality } from "./lib/inputModality";
 import "./index.css";
+
+// Focus rings for keyboard users only — see src/lib/inputModality.ts.
+initializeInputModality();
 
 const queryClient = new QueryClient({
   defaultOptions: {

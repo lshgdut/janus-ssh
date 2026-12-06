@@ -8,16 +8,18 @@ interface Props {
   children: ReactNode;
 }
 
+/** A sidebar row: 28px high, radius 6, `--bg-selected` when it is the
+ *  current route. */
 export function NavLink({ to, icon, children }: Props) {
   return (
     <RouterNavLink
       to={to}
       className={({ isActive }) =>
         cn(
-          "w-full flex items-center gap-2 px-3 py-2 text-sm rounded",
+          "flex h-nav-row w-full items-center gap-2 rounded-control px-2 text-body transition-colors",
           isActive
-            ? "bg-accent text-accent-foreground"
-            : "hover:bg-accent/50"
+            ? "bg-selected font-medium text-fg-1"
+            : "text-fg-2 hover:bg-subtle hover:text-fg-1"
         )
       }
     >

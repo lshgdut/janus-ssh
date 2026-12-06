@@ -3,6 +3,19 @@ import { Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSshHosts } from "@/lib/query/ssh-config";
 import { Combobox } from "@/components/Combobox";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import type { Behavior, PortForward, Profile } from "@/lib/schemas";
 
 /** What the editor hands back. The host alias is camelCase because it is
@@ -16,10 +29,11 @@ export interface ProfileFormValues {
 }
 
 interface Props {
+  open: boolean;
   /** The profile being edited — undefined means "create a new one". */
   profile?: Profile;
+  onOpenChange: (open: boolean) => void;
   onSubmit: (values: ProfileFormValues) => void;
-  onCancel: () => void;
   busy?: boolean;
 }
 
@@ -50,7 +64,92 @@ const DEFAULT_BEHAVIOR: Behavior = {
   auto_start: false,
 };
 
-export function ProfileEditor({ profile, onSubmit, onCancel, busy }: Props) {
+/** A label above its control — every input in the editor has one. */
+function Field({
+  id,
+  label,
+  className,
+  children,
+}: {
+  id: string;
+  label: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={`flex flex-col gap-1.5 ${className ?? ""}`}>
+      <Label htmlFor={id}>{label}</Label>
+      {children}
+    </div>
+  );
+}
+
+/** One behaviour switch: the label on the left, the switch on the right. */
+function Toggle({
+  id,
+  label,
+  checked,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <Label htmlFor={id} className="text-body font-normal text-fg-1">
+        {label}
+      </Label>
+      <Switch id={id} checked={checked} onCheckedChange={onChange} />
+    </div>
+  );
+}
+
+/**
+ * The profile editor, in a right-hand drawer.
+ *
+ * It used to render inline above the list, which pushed the list down and —
+ * for a profile far down the page — put the form outside the visible area.
+ * The drawer overlays the list instead: the rows stay where they are, and
+ * the form is always in view.
+ */
+export function ProfileEditor({
+  open,
+  profile,
+  onOpenChange,
+  onSubmit,
+  busy,
+}: Props) {
+  const { t } = useTranslation();
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent width={560} closeLabel={t("common.close")}>
+        {/*
+          * Radix mounts the drawer's content only while it is open, so the
+          * form below is a fresh component on every open: it starts from the
+          * profile, and a cancelled draft is gone. This component stays
+          * mounted across opens, which is why the state cannot live here.
+          */}
+        <ProfileForm
+          profile={profile}
+          onSubmit={onSubmit}
+          onCancel={() => onOpenChange(false)}
+          busy={busy}
+        />
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+interface FormProps {
+  profile?: Profile;
+  onSubmit: (values: ProfileFormValues) => void;
+  onCancel: () => void;
+  busy?: boolean;
+}
+
+function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
   const { t } = useTranslation();
   // The hosts in ~/.ssh/config — suggestions for the alias field. The
   // field stays free text: an alias that is not in the config is legal.
@@ -86,32 +185,28 @@ export function ProfileEditor({ profile, onSubmit, onCancel, busy }: Props) {
     <form
       onSubmit={submit}
       data-testid="profile-editor"
-      className="p-4 border border-border rounded bg-card space-y-4"
+      className="flex min-h-0 flex-1 flex-col"
     >
-      <h3 className="font-medium">
-        {profile ? t("profiles.edit") : t("profiles.new")}
-      </h3>
+      <SheetHeader>
+        <SheetTitle>
+          {profile ? t("profiles.edit") : t("profiles.new")}
+        </SheetTitle>
+        <SheetDescription>
+          {profile ? `@${profile.ssh_host_alias}` : t("profiles.newDescription")}
+        </SheetDescription>
+      </SheetHeader>
 
-      <div className="flex gap-3">
-        <div className="flex-1">
-          <label htmlFor="profile-name" className="block text-sm font-medium mb-1">
-            {t("profiles.name")}
-          </label>
-          <input
+      <SheetBody className="space-y-5">
+        <Field id="profile-name" label={t("profiles.name")}>
+          <Input
             id="profile-name"
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            className="border border-border rounded px-3 py-2 bg-background w-full"
           />
-        </div>
-        <div className="flex-1">
-          <label
-            htmlFor="profile-host"
-            className="block text-sm font-medium mb-1"
-          >
-            {t("profiles.host")}
-          </label>
+        </Field>
+
+        <Field id="profile-host" label={t("profiles.host")}>
           <Combobox
             id="profile-host"
             value={sshHostAlias}
@@ -120,177 +215,156 @@ export function ProfileEditor({ profile, onSubmit, onCancel, busy }: Props) {
             placeholder={t("profiles.hostPlaceholder")}
             emptyLabel={t("profiles.noHosts")}
           />
-        </div>
-      </div>
+        </Field>
 
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="text-sm font-medium">{t("profiles.forwards")}</span>
-          <button
-            type="button"
-            onClick={() => setForwards((c) => [...c, newForward()])}
-            className="flex items-center gap-1 px-2 py-1 border border-border rounded text-sm"
-          >
-            <Plus size={14} /> {t("profiles.addForward")}
-          </button>
-        </div>
-
-        {forwards.length === 0 && (
-          <p className="text-sm text-muted-foreground">
-            {t("profiles.noForwards")}
-          </p>
-        )}
-
-        {forwards.map((f, index) => (
-          <div key={f.id} className="flex gap-2 items-end">
-            <div>
-              <label
-                htmlFor={`fwd-local-host-${f.id}`}
-                className="block text-xs text-muted-foreground mb-1"
-              >
-                {t("profiles.localHost")}
-              </label>
-              <input
-                id={`fwd-local-host-${f.id}`}
-                type="text"
-                value={f.local_host}
-                onChange={(e) =>
-                  setForward(index, { local_host: e.target.value })
-                }
-                className="border border-border rounded px-2 py-1 bg-background w-32"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor={`fwd-local-port-${f.id}`}
-                className="block text-xs text-muted-foreground mb-1"
-              >
-                {t("profiles.localPort")}
-              </label>
-              <input
-                id={`fwd-local-port-${f.id}`}
-                type="number"
-                value={f.local_port}
-                onChange={(e) =>
-                  setForward(index, { local_port: Number(e.target.value) })
-                }
-                className="border border-border rounded px-2 py-1 bg-background w-24"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor={`fwd-remote-host-${f.id}`}
-                className="block text-xs text-muted-foreground mb-1"
-              >
-                {t("profiles.remoteHost")}
-              </label>
-              <input
-                id={`fwd-remote-host-${f.id}`}
-                type="text"
-                value={f.remote_host}
-                onChange={(e) =>
-                  setForward(index, { remote_host: e.target.value })
-                }
-                className="border border-border rounded px-2 py-1 bg-background w-32"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor={`fwd-remote-port-${f.id}`}
-                className="block text-xs text-muted-foreground mb-1"
-              >
-                {t("profiles.remotePort")}
-              </label>
-              <input
-                id={`fwd-remote-port-${f.id}`}
-                type="number"
-                value={f.remote_port}
-                onChange={(e) =>
-                  setForward(index, { remote_port: Number(e.target.value) })
-                }
-                className="border border-border rounded px-2 py-1 bg-background w-24"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor={`fwd-label-${f.id}`}
-                className="block text-xs text-muted-foreground mb-1"
-              >
-                {t("profiles.label")}
-              </label>
-              <input
-                id={`fwd-label-${f.id}`}
-                type="text"
-                value={f.label ?? ""}
-                onChange={(e) =>
-                  setForward(index, { label: e.target.value || null })
-                }
-                className="border border-border rounded px-2 py-1 bg-background w-28"
-              />
-            </div>
-            <button
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-caption font-medium text-fg-1">
+              {t("profiles.forwards")}
+            </span>
+            <Button
               type="button"
-              aria-label={t("profiles.removeForward")}
-              onClick={() =>
-                setForwards((c) => c.filter((_, i) => i !== index))
-              }
-              className="p-2 text-destructive rounded hover:bg-destructive/10"
+              variant="neutral"
+              size="compact"
+              onClick={() => setForwards((c) => [...c, newForward()])}
             >
-              <Trash2 size={16} />
-            </button>
+              <Plus size={14} strokeWidth={1.75} />
+              {t("profiles.addForward")}
+            </Button>
           </div>
-        ))}
-      </div>
 
-      <div className="flex gap-4">
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input
-            type="checkbox"
+          {forwards.length === 0 && (
+            <p className="rounded-panel border border-dashed border-border px-3 py-4 text-center text-caption text-fg-3">
+              {t("profiles.noForwards")}
+            </p>
+          )}
+
+          {forwards.map((f, index) => (
+            <div
+              key={f.id}
+              className="space-y-2.5 rounded-panel border border-border bg-app p-3"
+            >
+              <div className="grid grid-cols-2 gap-2.5">
+                <Field
+                  id={`fwd-local-host-${f.id}`}
+                  label={t("profiles.localHost")}
+                >
+                  <Input
+                    id={`fwd-local-host-${f.id}`}
+                    type="text"
+                    value={f.local_host}
+                    onChange={(e) =>
+                      setForward(index, { local_host: e.target.value })
+                    }
+                  />
+                </Field>
+                <Field
+                  id={`fwd-local-port-${f.id}`}
+                  label={t("profiles.localPort")}
+                >
+                  <Input
+                    id={`fwd-local-port-${f.id}`}
+                    type="number"
+                    value={f.local_port}
+                    onChange={(e) =>
+                      setForward(index, { local_port: Number(e.target.value) })
+                    }
+                  />
+                </Field>
+                <Field
+                  id={`fwd-remote-host-${f.id}`}
+                  label={t("profiles.remoteHost")}
+                >
+                  <Input
+                    id={`fwd-remote-host-${f.id}`}
+                    type="text"
+                    value={f.remote_host}
+                    onChange={(e) =>
+                      setForward(index, { remote_host: e.target.value })
+                    }
+                  />
+                </Field>
+                <Field
+                  id={`fwd-remote-port-${f.id}`}
+                  label={t("profiles.remotePort")}
+                >
+                  <Input
+                    id={`fwd-remote-port-${f.id}`}
+                    type="number"
+                    value={f.remote_port}
+                    onChange={(e) =>
+                      setForward(index, { remote_port: Number(e.target.value) })
+                    }
+                  />
+                </Field>
+              </div>
+              <div className="flex items-end gap-2">
+                <Field
+                  id={`fwd-label-${f.id}`}
+                  label={t("profiles.label")}
+                  className="flex-1"
+                >
+                  <Input
+                    id={`fwd-label-${f.id}`}
+                    type="text"
+                    value={f.label ?? ""}
+                    onChange={(e) =>
+                      setForward(index, { label: e.target.value || null })
+                    }
+                  />
+                </Field>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  size="icon-compact"
+                  aria-label={t("profiles.removeForward")}
+                  title={t("profiles.removeForward")}
+                  onClick={() =>
+                    setForwards((c) => c.filter((_, i) => i !== index))
+                  }
+                  className="text-danger hover:bg-danger-soft hover:text-danger-text"
+                >
+                  <Trash2 size={16} strokeWidth={1.75} />
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="space-y-3 border-t border-border pt-4">
+          <Toggle
+            id="behavior-enabled"
+            label={t("profiles.enabled")}
             checked={behavior.enabled}
-            onChange={(e) =>
-              setBehavior((b) => ({ ...b, enabled: e.target.checked }))
-            }
+            onChange={(enabled) => setBehavior((b) => ({ ...b, enabled }))}
           />
-          <span>{t("profiles.enabled")}</span>
-        </label>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input
-            type="checkbox"
+          <Toggle
+            id="behavior-auto-reconnect"
+            label={t("profiles.autoReconnect")}
             checked={behavior.auto_reconnect}
-            onChange={(e) =>
-              setBehavior((b) => ({ ...b, auto_reconnect: e.target.checked }))
+            onChange={(auto_reconnect) =>
+              setBehavior((b) => ({ ...b, auto_reconnect }))
             }
           />
-          <span>{t("profiles.autoReconnect")}</span>
-        </label>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input
-            type="checkbox"
+          <Toggle
+            id="behavior-auto-start"
+            label={t("profiles.autoStart")}
             checked={behavior.auto_start}
-            onChange={(e) =>
-              setBehavior((b) => ({ ...b, auto_start: e.target.checked }))
+            onChange={(auto_start) =>
+              setBehavior((b) => ({ ...b, auto_start }))
             }
           />
-          <span>{t("profiles.autoStart")}</span>
-        </label>
-      </div>
+        </div>
+      </SheetBody>
 
-      <div className="flex gap-2 justify-end">
-        <button
-          type="button"
-          onClick={onCancel}
-          className="px-3 py-2 border border-border rounded text-sm"
-        >
+      <SheetFooter>
+        <Button type="button" variant="neutral" onClick={onCancel}>
           {t("common.cancel")}
-        </button>
-        <button
-          type="submit"
-          disabled={!canSubmit || busy}
-          className="px-3 py-2 bg-primary text-primary-foreground rounded text-sm disabled:opacity-40"
-        >
+        </Button>
+        <Button type="submit" disabled={!canSubmit || busy}>
           {t("profiles.save")}
-        </button>
-      </div>
+        </Button>
+      </SheetFooter>
     </form>
   );
 }

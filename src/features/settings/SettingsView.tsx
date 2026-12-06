@@ -2,27 +2,55 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSettings, useUpdateSettings } from "@/lib/query/settings";
 import { writeLanguage } from "@/lib/language";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import type { AppSettings, Theme } from "@/lib/schemas";
 
-/** A labelled checkbox. */
+/** A row of a settings panel: the label on the left, the control on the
+ *  right. */
+function Row({
+  id,
+  label,
+  children,
+}: {
+  id: string;
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 px-3 py-2.5">
+      <Label htmlFor={id} className="text-body font-normal text-fg-1">
+        {label}
+      </Label>
+      {children}
+    </div>
+  );
+}
+
+/** A labelled switch. */
 function Toggle({
+  id,
   label,
   checked,
   onChange,
 }: {
+  id: string;
   label: string;
   checked: boolean;
   onChange: (value: boolean) => void;
 }) {
   return (
-    <label className="flex items-center gap-2 text-sm cursor-pointer">
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-      />
-      <span>{label}</span>
-    </label>
+    <Row id={id} label={label}>
+      <Switch id={id} checked={checked} onCheckedChange={onChange} />
+    </Row>
   );
 }
 
@@ -59,20 +87,17 @@ function NumberField({
   };
 
   return (
-    <div>
-      <label htmlFor={id} className="block text-sm font-medium mb-1">
-        {label}
-      </label>
-      <input
+    <Row id={id} label={label}>
+      <Input
         id={id}
         type="number"
         step={step}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
-        className="border border-border rounded px-3 py-2 bg-background w-40"
+        className="w-40"
       />
-    </div>
+    </Row>
   );
 }
 
@@ -96,22 +121,20 @@ function TextField({
   }, [value]);
 
   return (
-    <div>
-      <label htmlFor={id} className="block text-sm font-medium mb-1">
-        {label}
-      </label>
-      <input
+    <Row id={id} label={label}>
+      <Input
         id={id}
         type="text"
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={() => onChange(draft)}
-        className="border border-border rounded px-3 py-2 bg-background w-80"
+        className="w-72 font-mono"
       />
-    </div>
+    </Row>
   );
 }
 
+/** A titled group of rows, in a panel. */
 function Section({
   title,
   children,
@@ -120,11 +143,11 @@ function Section({
   children: React.ReactNode;
 }) {
   return (
-    <section className="space-y-3">
-      <h3 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-        {title}
-      </h3>
-      {children}
+    <section className="space-y-2">
+      <h3 className="text-section text-fg-1">{title}</h3>
+      <div className="divide-y divide-border rounded-panel border border-border bg-surface">
+        {children}
+      </div>
     </section>
   );
 }
@@ -135,11 +158,11 @@ export function SettingsView() {
   const updateSettings = useUpdateSettings();
 
   if (isLoading) {
-    return <p className="p-6 text-muted-foreground">{t("common.loading")}</p>;
+    return <p className="p-6 text-body text-fg-3">{t("common.loading")}</p>;
   }
   if (error || !data) {
     return (
-      <p className="p-6 text-destructive">
+      <p className="p-6 text-body text-danger-text">
         {String((error as Error)?.message ?? error ?? "Failed to load settings")}
       </p>
     );
@@ -160,21 +183,24 @@ export function SettingsView() {
     });
 
   return (
-    <div className="p-6 space-y-6">
-      <h2 className="text-2xl font-semibold">{t("settings.title")}</h2>
+    <div className="max-w-3xl space-y-6 p-6">
+      <h2 className="text-page text-fg-1">{t("settings.title")}</h2>
 
       <Section title={t("settings.general")}>
         <Toggle
+          id="launch-at-login"
           label={t("settings.launchAtLogin")}
           checked={data.general.launch_at_login}
           onChange={(v) => patchGeneral({ launch_at_login: v })}
         />
         <Toggle
+          id="show-menu-bar-icon"
           label={t("settings.showMenuBarIcon")}
           checked={data.general.show_menu_bar_icon}
           onChange={(v) => patchGeneral({ show_menu_bar_icon: v })}
         />
         <Toggle
+          id="quit-on-window-close"
           label={t("settings.quitOnWindowClose")}
           checked={data.general.quit_on_window_close}
           onChange={(v) => patchGeneral({ quit_on_window_close: v })}
@@ -182,15 +208,14 @@ export function SettingsView() {
       </Section>
 
       <Section title={t("settings.ssh")}>
-        <div>
-          <TextField
-            id="ssh-config-path"
-            label={t("settings.sshConfigPath")}
-            value={data.ssh.config_path}
-            onChange={(v) => patchSsh({ config_path: v })}
-          />
-        </div>
+        <TextField
+          id="ssh-config-path"
+          label={t("settings.sshConfigPath")}
+          value={data.ssh.config_path}
+          onChange={(v) => patchSsh({ config_path: v })}
+        />
         <Toggle
+          id="resolve-includes"
           label={t("settings.resolveIncludes")}
           checked={data.ssh.resolve_includes}
           onChange={(v) => patchSsh({ resolve_includes: v })}
@@ -199,16 +224,19 @@ export function SettingsView() {
 
       <Section title={t("settings.tunnel")}>
         <Toggle
+          id="default-auto-reconnect"
           label={t("settings.defaultAutoReconnect")}
           checked={data.tunnel.default_auto_reconnect}
           onChange={(v) => patchTunnel({ default_auto_reconnect: v })}
         />
         <Toggle
+          id="default-port-conflict-check"
           label={t("settings.defaultPortConflictCheck")}
           checked={data.tunnel.default_port_conflict_check}
           onChange={(v) => patchTunnel({ default_port_conflict_check: v })}
         />
         <Toggle
+          id="exit-on-forward-failure"
           label={t("settings.exitOnForwardFailure")}
           checked={data.tunnel.exit_on_forward_failure}
           onChange={(v) => patchTunnel({ exit_on_forward_failure: v })}
@@ -241,50 +269,46 @@ export function SettingsView() {
       </Section>
 
       <Section title={t("settings.appearance")}>
-        <div>
-          <label
-            htmlFor="theme"
-            className="block text-sm font-medium mb-1"
-          >
-            {t("settings.theme")}
-          </label>
-          <select
-            id="theme"
+        <Row id="theme" label={t("settings.theme")}>
+          <Select
             value={data.general.theme}
-            onChange={(e) =>
-              patchGeneral({ theme: e.target.value as Theme })
-            }
-            className="border border-border rounded px-3 py-2 bg-background"
+            onValueChange={(value) => patchGeneral({ theme: value as Theme })}
           >
-            <option value="System">{t("settings.systemTheme")}</option>
-            <option value="Light">{t("settings.light")}</option>
-            <option value="Dark">{t("settings.dark")}</option>
-          </select>
-        </div>
+            <SelectTrigger id="theme" className="w-48">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="System">{t("settings.systemTheme")}</SelectItem>
+              <SelectItem value="Light">{t("settings.light")}</SelectItem>
+              <SelectItem value="Dark">{t("settings.dark")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
 
-        <div>
-          <label htmlFor="lang" className="block text-sm font-medium mb-1">
-            {t("settings.language")}
-          </label>
-          <select
-            id="lang"
+        <Row id="lang" label={t("settings.language")}>
+          <Select
             // Controlled — `i18n.language` is the single source of truth.
             // It used to carry a `defaultValue` as well, which React warns
             // about ("must be either controlled or uncontrolled").
             value={i18n.language}
-            onChange={(e) => {
+            onValueChange={(value) => {
               // The language is not in settings.json — it is an i18next
               // concern, so it lives in the webview's storage (see
               // src/lib/language.ts). Without the write it reset to
               // English on every launch.
-              writeLanguage(e.target.value);
-              void i18n.changeLanguage(e.target.value);
+              writeLanguage(value);
+              void i18n.changeLanguage(value);
             }}
-            className="border border-border rounded px-3 py-2 bg-background"
           >
-            <option value="en">{t("settings.english")}</option>
-            <option value="zh">{t("settings.chinese")}</option>
-          </select>        </div>
+            <SelectTrigger id="lang" className="w-48">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="en">{t("settings.english")}</SelectItem>
+              <SelectItem value="zh">{t("settings.chinese")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
       </Section>
     </div>
   );

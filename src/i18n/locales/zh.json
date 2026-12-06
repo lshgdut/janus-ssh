@@ -10,7 +10,9 @@
     "loading": "加载中…",
     "error": "错误",
     "dismiss": "关闭",
-    "cancel": "取消"
+    "cancel": "取消",
+    "close": "关闭",
+    "confirm": "确认"
   },
   "profiles": {
     "title": "配置文件",
@@ -52,14 +54,25 @@
     "duplicateAction": "复制",
     "deleteAction": "删除",
     "deleteConfirm": "删除这个配置？",
+    "deleteWarning": "「{{name}}」和它的端口转发都会被移除，这一步不能撤销。",
     "deleteYes": "删除",
     "deleteNo": "取消",
     "hostPlaceholder": "主机别名",
-    "noHosts": "~/.ssh/config 里没有主机"
+    "noHosts": "~/.ssh/config 里没有主机",
+    "newDescription": "一个 SSH 进程，以及它转发的端口。",
+    "count_one": "{{count}} 个配置",
+    "count_other": "{{count}} 个配置"
   },
   "hosts": {
     "title": "SSH 主机",
-    "placeholder": "即将推出 — T7"
+    "empty": "~/.ssh/config 里没有主机。",
+    "count_other": "{{count}} 台主机",
+    "identityFiles": "密钥文件",
+    "proxyJump": "跳板机",
+    "forwardAgent": "转发 Agent",
+    "serverAliveInterval": "存活间隔（秒）",
+    "yes": "是",
+    "no": "否"
   },
   "settings": {
     "title": "设置",

@@ -8,10 +8,15 @@ import { router } from "./router";
 
 vi.mock("@/lib/query/profiles", () => ({
   useProfiles: () => ({ data: [], isLoading: false, isError: false, error: null }),
+  useCreateProfile: () => ({ mutate: () => {}, isPending: false }),
+  useUpdateProfile: () => ({ mutate: () => {}, isPending: false }),
+  useDeleteProfile: () => ({ mutate: () => {} }),
+  useDuplicateProfile: () => ({ mutate: () => {} }),
 }));
 vi.mock("@/lib/query/tunnels", () => ({
   useStartTunnel: () => ({ mutate: () => {} }),
   useStopTunnel: () => ({ mutate: () => {} }),
+  useTunnels: () => ({ data: [] }),
 }));
 vi.mock("@/lib/query/settings", () => ({
   useSettings: () => ({ data: null }),

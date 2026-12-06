@@ -44,8 +44,9 @@ describe("SettingsView", () => {
     vi.mocked(useUpdateSettings).mockReturnValue({ mutate: vi.fn() } as unknown as ReturnType<typeof useUpdateSettings>);
 
     render(wrap(<SettingsView />));
+    // A Radix select: the trigger is a button that shows the current value.
     const themeSelect = await screen.findByLabelText(/theme/i);
-    expect((themeSelect as HTMLSelectElement).value).toBe("System");
+    expect(themeSelect).toHaveTextContent("System");
   });
 
   it("renders the settings the Swift app had — the toggles and the fields", async () => {
@@ -113,8 +114,8 @@ describe("SettingsView", () => {
     vi.mocked(useUpdateSettings).mockReturnValue({ mutate } as unknown as ReturnType<typeof useUpdateSettings>);
 
     render(wrap(<SettingsView />));
-    const themeSelect = await screen.findByLabelText(/theme/i);
-    await userEvent.selectOptions(themeSelect, "Dark");
+    await userEvent.click(await screen.findByLabelText(/theme/i));
+    await userEvent.click(await screen.findByRole("option", { name: "Dark" }));
     expect(mutate).toHaveBeenCalledWith({
       general: expect.objectContaining({ theme: "Dark" }),
     });

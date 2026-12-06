@@ -10,7 +10,9 @@
     "loading": "Loading…",
     "error": "Error",
     "dismiss": "Dismiss",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "close": "Close",
+    "confirm": "Confirm"
   },
   "profiles": {
     "title": "Profiles",
@@ -52,14 +54,26 @@
     "duplicateAction": "Duplicate",
     "deleteAction": "Delete",
     "deleteConfirm": "Delete this profile?",
+    "deleteWarning": "\"{{name}}\" and its port forwards will be removed. This cannot be undone.",
     "deleteYes": "Delete",
     "deleteNo": "Cancel",
     "hostPlaceholder": "host alias",
-    "noHosts": "No hosts in ~/.ssh/config"
+    "noHosts": "No hosts in ~/.ssh/config",
+    "newDescription": "One SSH process and the ports it forwards.",
+    "count_one": "{{count}} profile",
+    "count_other": "{{count}} profiles"
   },
   "hosts": {
     "title": "SSH Hosts",
-    "placeholder": "Coming soon — T7"
+    "empty": "No hosts in ~/.ssh/config.",
+    "count_one": "{{count}} host",
+    "count_other": "{{count}} hosts",
+    "identityFiles": "Identity files",
+    "proxyJump": "Proxy jump",
+    "forwardAgent": "Forward agent",
+    "serverAliveInterval": "Server alive interval (s)",
+    "yes": "yes",
+    "no": "no"
   },
   "settings": {
     "title": "Settings",

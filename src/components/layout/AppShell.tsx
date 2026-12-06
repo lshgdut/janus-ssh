@@ -16,9 +16,9 @@ export function AppShell() {
   useTrayCommands();
 
   return (
-    <div className="flex h-screen bg-background text-foreground">
+    <div className="flex h-screen bg-app text-fg-1">
       <Sidebar />
-      <main className="flex-1 overflow-auto">
+      <main className="min-w-0 flex-1 overflow-auto">
         <Outlet />
       </main>
       <Toaster />

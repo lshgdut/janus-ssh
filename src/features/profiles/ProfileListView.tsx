@@ -9,6 +9,7 @@ import {
   useUpdateProfile,
 } from "@/lib/query/profiles";
 import { useStartTunnel, useStopTunnel, useTunnels } from "@/lib/query/tunnels";
+import { Button } from "@/components/ui/button";
 import { ProfileRow } from "./ProfileRow";
 import { ProfileEditor, type ProfileFormValues } from "./ProfileEditor";
 import { EmptyState } from "./EmptyState";
@@ -43,59 +44,69 @@ export function ProfileListView() {
     setEditorOpen(true);
   };
 
-  const submit = (values: ProfileFormValues) => {
-    if (editing) {
-      // The whole profile goes back — the command takes a `Profile`, and
-      // the engine does not fill in `updated_at` for us.
-      updateProfile.mutate({
-        ...editing,
-        name: values.name,
-        ssh_host_alias: values.sshHostAlias,
-        forwards: values.forwards,
-        behavior: values.behavior,
-        updated_at: new Date().toISOString(),
-      });
-    } else {
-      createProfile.mutate({
-        name: values.name,
-        sshHostAlias: values.sshHostAlias,
-        forwards: values.forwards,
-        behavior: values.behavior,
-      });
-    }
+  const closeEditor = () => {
     setEditorOpen(false);
     setEditing(undefined);
   };
 
+  const submit = (values: ProfileFormValues) => {
+    // The drawer closes only once the engine has taken the profile: a failed
+    // save keeps the form open with everything the user typed still in it.
+    if (editing) {
+      // The whole profile goes back — the command takes a `Profile`, and
+      // the engine does not fill in `updated_at` for us.
+      updateProfile.mutate(
+        {
+          ...editing,
+          name: values.name,
+          ssh_host_alias: values.sshHostAlias,
+          forwards: values.forwards,
+          behavior: values.behavior,
+          updated_at: new Date().toISOString(),
+        },
+        { onSuccess: closeEditor }
+      );
+    } else {
+      createProfile.mutate(
+        {
+          name: values.name,
+          sshHostAlias: values.sshHostAlias,
+          forwards: values.forwards,
+          behavior: values.behavior,
+        },
+        { onSuccess: closeEditor }
+      );
+    }
+  };
+
   return (
     <div className="p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-2xl font-semibold">{t("profiles.title")}</h2>
-        <button
-          onClick={() => openEditor()}
-          className="flex items-center gap-2 px-3 py-2 bg-primary text-primary-foreground rounded text-sm"
-        >
-          <Plus size={16} /> {t("profiles.new")}
-        </button>
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <div>
+          <h2 className="text-page text-fg-1">{t("profiles.title")}</h2>
+          {profiles && profiles.length > 0 && (
+            <p className="mt-0.5 text-caption text-fg-3">
+              {t("profiles.count", { count: profiles.length })}
+            </p>
+          )}
+        </div>
+        {/* The one solid button of this view. */}
+        <Button onClick={() => openEditor()}>
+          <Plus size={16} strokeWidth={1.75} />
+          {t("profiles.new")}
+        </Button>
       </div>
+
       {isLoading && (
-        <div className="p-8 text-center text-muted-foreground">{t("common.loading")}</div>
+        <div className="p-8 text-center text-body text-fg-3">
+          {t("common.loading")}
+        </div>
       )}
       {isError && !dismissed && (
         <ErrorBanner error={error} onDismiss={() => setDismissed(true)} />
       )}
       {!isLoading && !isError && (
-        <div className="space-y-3">
-          {editorOpen && (
-            <ProfileEditor
-              profile={editing}
-              onSubmit={submit}
-              onCancel={() => {
-                setEditorOpen(false);
-                setEditing(undefined);
-              }}
-            />
-          )}
+        <div className="space-y-2">
           {profiles && profiles.length === 0 ? (
             <EmptyState />
           ) : (
@@ -114,6 +125,19 @@ export function ProfileListView() {
           )}
         </div>
       )}
+
+      {/* The editor is a drawer over the list: it no longer pushes the rows
+        * down, and it is never scrolled out of view. */}
+      <ProfileEditor
+        open={editorOpen}
+        profile={editing}
+        onOpenChange={(open) => {
+          if (open) setEditorOpen(true);
+          else closeEditor();
+        }}
+        onSubmit={submit}
+        busy={createProfile.isPending || updateProfile.isPending}
+      />
     </div>
   );
 }

@@ -2,55 +2,383 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * Design tokens — a port of cc-switch's v7 design system
+ * (docs/design-system.html, its `src/index.css` + `tailwind.config.cjs`).
+ *
+ * Two layers, as in cc-switch:
+ *   1. the shadcn HSL names (`--background`, `--primary`, …) — kept so the
+ *      class names that predate this port keep working, with their values
+ *      re-pointed at v7;
+ *   2. the v7 tokens (`--bg-app`, `--text-1`, `--action-*`, …) — what new
+ *      code uses.
+ *
+ * The theme colour #F97316 occupies only the `--action-*` and `--ring`
+ * slots: solid buttons, switches, checkboxes, focus rings, links.
+ */
 @layer base {
   :root {
     --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
+    --foreground: 240 5.9% 10%;
     --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
-    --primary: 222.2 47.4% 11.2%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
+    --card-foreground: 240 5.9% 10%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 5.9% 10%;
+
+    --primary: 240 5.9% 10%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 240 10.3% 94.3%;
+    --secondary-foreground: 240 5.9% 10%;
+
+    --muted: 240 10.3% 94.3%;
+    --muted-foreground: 240 4.3% 41.4%;
+    --accent: 240 10.3% 94.3%;
+    --accent-foreground: 240 5.9% 10%;
+
     --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 222.2 84% 4.9%;
+    --destructive-foreground: 0 0% 98%;
+
+    --border: 240 10.2% 90.4%;
+    --input: 240 10.2% 90.4%;
+    /* Focus ring = the theme colour. */
+    --ring: 24.6 95% 53.1%;
+
     --radius: 0.5rem;
+
+    /* v7 neutral surfaces and text. */
+    --bg-app: #ffffff;
+    --bg-sidebar: #f5f5f7;
+    --bg-subtle: #efeff2;
+    --bg-selected: #e4e4ea;
+    --bg-card: #ffffff;
+    --border-strong: #cfcfd6;
+    --text-1: #18181b;
+    --text-2: #52525b;
+    --text-3: #65656e;
+
+    /* Theme colour — the only hue that means "you can act on this". */
+    --action-bg: #f97316;
+    --action-fg: #ffffff;
+    --action-hover: #ea620a;
+    /* Orange as text (links, selected text) drops one step for contrast. */
+    --action-text: #c2410c;
+    --action-soft: #fff1e6;
+
+    --inverse-bg: #18181b;
+    --inverse-fg: #ffffff;
+    --inverse-hover: #2e2e33;
+    --overlay: rgba(9, 9, 11, 0.36);
+    --control-off: #888890;
+
+    /* Semantic colours — always "soft background + text colour". */
+    --success: #16a34a;
+    --success-text: #007634;
+    --success-soft: #e8f7ee;
+    --warning: #d97706;
+    --warning-text: #a64a00;
+    --warning-soft: #fef3c7;
+    --danger: #dc2626;
+    --danger-text: #b91c1c;
+    --danger-soft: #fee2e2;
+
+    --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
+    --shadow-md:
+      0 4px 12px rgba(16, 24, 40, 0.08), 0 1px 3px rgba(16, 24, 40, 0.06);
+    --shadow-lg:
+      0 20px 40px rgba(16, 24, 40, 0.16), 0 4px 12px rgba(16, 24, 40, 0.08);
   }
 
   .dark {
-    --background: 222.2 84% 4.9%;
-    --foreground: 210 40% 98%;
-    --card: 222.2 84% 4.9%;
-    --card-foreground: 210 40% 98%;
-    --primary: 210 40% 98%;
-    --primary-foreground: 222.2 47.4% 11.2%;
-    --secondary: 217.2 32.6% 17.5%;
-    --secondary-foreground: 210 40% 98%;
-    --muted: 217.2 32.6% 17.5%;
-    --muted-foreground: 215 20.2% 65.1%;
-    --accent: 217.2 32.6% 17.5%;
-    --accent-foreground: 210 40% 98%;
+    --background: 240 3.4% 11.4%;
+    /* Text matches --text-1 below: pure white across a whole screen glares. */
+    --foreground: 240 5.9% 90%;
+    --card: 240 5.2% 19%;
+    --card-foreground: 240 5.9% 90%;
+    --popover: 240 5.2% 19%;
+    --popover-foreground: 240 5.9% 90%;
+
+    --primary: 240 4.8% 95.9%;
+    --primary-foreground: 240 5.9% 10%;
+
+    --secondary: 240 5% 15.7%;
+    --secondary-foreground: 240 5.9% 90%;
+
+    --muted: 240 5% 15.7%;
+    --muted-foreground: 240 5.4% 68.6%;
+    --accent: 240 5% 15.7%;
+    --accent-foreground: 240 5.9% 90%;
+
     --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 217.2 32.6% 17.5%;
-    --input: 217.2 32.6% 17.5%;
-    --ring: 212.7 26.8% 83.9%;
+    --destructive-foreground: 0 0% 98%;
+
+    --border: 240 5.3% 25.7%;
+    --input: 240 5.3% 25.7%;
+    /* Dark mode dims the focus ring: a bright orange outline on a dark
+     * surface is harsh. */
+    --ring: 24 66% 54%;
+
+    --bg-app: #1c1c1e;
+    --bg-sidebar: #161618;
+    --bg-subtle: #26262a;
+    --bg-selected: #313136;
+    --bg-card: #2e2e33;
+    --border-strong: #4a4a52;
+    /* All three text steps sit below pure white and keep their lightness
+     * apart, or the whole screen flattens out. */
+    --text-1: #e4e4e7;
+    --text-2: #ababb3;
+    --text-3: #9a9aa2;
+
+    /* Solid fills drop one step (large areas) + white text; text and focus
+     * outlines go one step brighter. */
+    --action-bg: #ea580c;
+    --action-fg: #ffffff;
+    --action-hover: #f06d1f;
+    --action-text: #fb923c;
+    /* A translucent tint over the card / sidebar surface: an opaque dark
+     * orange reads as a brown slab. */
+    --action-soft: rgba(249, 115, 21, 0.12);
+
+    --inverse-bg: #f4f4f5;
+    --inverse-fg: #18181b;
+    --inverse-hover: #e4e4e7;
+    --overlay: rgba(0, 0, 0, 0.55);
+    --control-off: #6f6f77;
+
+    --success: #4ade80;
+    --success-text: #4ade80;
+    --success-soft: #0f2b1a;
+    --warning: #fbbf24;
+    --warning-text: #fcd34d;
+    --warning-soft: #33260a;
+    --danger: #f87171;
+    --danger-text: #fca5a5;
+    --danger-soft: #3a1414;
+
+    /* Dark mode has no visible drop shadow, so the small one carries an 8%
+     * white outline instead. */
+    --shadow-sm:
+      0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.4);
+    --shadow-lg: 0 20px 40px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.4);
   }
+}
+
+/*
+ * Type scale and control heights. cc-switch drives these from an interface
+ * density setting; Janus has no such setting, so they are the compact values
+ * and nothing switches them.
+ */
+:root {
+  --fs-badge: 11px;
+  --lh-badge: 16px;
+  --fs-caption: 12px;
+  --lh-caption: 18px;
+  --fs-body: 13px;
+  --lh-body: 20px;
+  --fs-strong: 14px;
+  --lh-strong: 20px;
+  --fs-section: 15px;
+  --lh-section: 22px;
+  --fs-title: 16px;
+  --lh-title: 24px;
+  --fs-page: 18px;
+  --lh-page: 26px;
+  --fs-xs: 12px;
+  --lh-xs: 16px;
+
+  --h-control: 32px;
+  --h-control-sm: 28px;
+  --h-nav-row: 28px;
+  --h-card: 58px;
+  --card-py: 10px;
 }
 
 @layer base {
   * {
     @apply border-border;
+    box-sizing: border-box;
   }
+
+  html {
+    @apply font-sans antialiased;
+    line-height: 1.5;
+    color-scheme: light;
+    overscroll-behavior: none;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
   body {
-    @apply bg-background text-foreground;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    @apply m-0 bg-app p-0 text-body text-fg-1;
+    /*
+     * Desktop app convention: UI text is not selectable, and the webview's
+     * system context menu does not appear on app chrome. Fields and content
+     * meant to be copied opt back in below.
+     */
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+  }
+
+  input,
+  textarea,
+  select,
+  [contenteditable="true"],
+  pre,
+  code,
+  .selectable {
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: auto;
+  }
+
+  *:focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+
+  /*
+   * The focus ring is for keyboard users only (src/lib/inputModality.ts puts
+   * `data-keyboard` on <html> when a navigation key was pressed). A button
+   * clicked with the mouse does not keep a theme-coloured outline. Inputs and
+   * textareas are exempt: focusing them by clicking still shows the glow.
+   */
+  html:not([data-keyboard])
+    :is(*:not(input, textarea, select, [contenteditable="true"])):focus-visible,
+  html:not([data-keyboard]) button:focus,
+  html:not([data-keyboard]) [role="tab"]:focus,
+  html:not([data-keyboard]) [tabindex]:focus {
+    outline: none;
+    --tw-ring-shadow: 0 0 #0000 !important;
+    --tw-ring-offset-shadow: 0 0 #0000 !important;
+  }
+}
+
+/*
+ * Checkboxes and radios are drawn here rather than left to the system: the
+ * native control's border, radius and dark-mode colours differ per platform.
+ * 16px, 1.5px border-strong outline; checked = theme colour fill + inverted
+ * tick (a radio becomes a thick theme-coloured ring).
+ */
+@layer components {
+  .ui-checkbox,
+  .ui-radio {
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-grid;
+    place-content: center;
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    border: 1.5px solid var(--border-strong);
+    background-color: var(--bg-card);
+    cursor: pointer;
+    transition:
+      background-color 150ms,
+      border-color 150ms;
+  }
+  .ui-checkbox {
+    border-radius: 4px;
+  }
+  .ui-radio {
+    border-radius: 9999px;
+  }
+  .ui-checkbox::before {
+    content: "";
+    width: 10px;
+    height: 10px;
+    background-color: var(--action-fg);
+    transform: scale(0);
+    transition: transform 120ms ease-out;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+  }
+  .ui-checkbox:indeterminate::before {
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 12h12'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 12h12'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+  }
+  .ui-checkbox:checked,
+  .ui-checkbox:indeterminate {
+    background-color: var(--action-bg);
+    border-color: var(--action-bg);
+  }
+  .ui-checkbox:checked::before,
+  .ui-checkbox:indeterminate::before {
+    transform: scale(1);
+  }
+  .ui-radio:checked {
+    border: 5px solid var(--action-bg);
+  }
+  .ui-checkbox:hover:not(:disabled):not(:checked):not(:indeterminate),
+  .ui-radio:hover:not(:disabled):not(:checked) {
+    border-color: var(--text-3);
+  }
+  .ui-checkbox:focus-visible,
+  .ui-radio:focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+  .ui-checkbox:disabled,
+  .ui-radio:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+}
+
+/* Thin, always-visible scrollbars. Do not set `scrollbar-width` /
+ * `scrollbar-color`: Chromium then ignores the ::-webkit-scrollbar rules. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background-clip: padding-box;
+  background-color: var(--border-strong);
+}
+
+/* Hover or drag thickens the thumb from 4px to 6px; only the transparent
+ * border changes, so the 8px gutter — and the content beside it — stays put. */
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  border-width: 1px;
+  background-color: var(--text-3);
+}
+
+@layer utilities {
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /*
+   * Always-visible 8px scrollbar gutter: a long list does not jump sideways
+   * when its content crosses the "can scroll" threshold. Not
+   * `scrollbar-gutter: stable` — WKWebView (macOS) does not reserve a gutter
+   * for a custom ::-webkit-scrollbar, so `overflow-y: scroll` is used
+   * instead: both states keep the gutter, the track is transparent, and no
+   * thumb is drawn when there is nothing to scroll.
+   */
+  .scroll-stable {
+    overflow-y: scroll;
   }
 }
