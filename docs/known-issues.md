@@ -411,3 +411,23 @@ their own change.
 
 **Workaround.** Run `make fmt` once, on its own, and land it as a separate
 commit. After that `make fmt-check` is a real gate.
+
+## 21. `host test` still has no host-key handling of its own
+
+**What it is.** `SshConfigService::test_connection`
+(`services/ssh_config_service.rs`) runs `/usr/bin/ssh -o BatchMode=yes
+-o ConnectTimeout=5 <alias> exit` directly — it does **not** go through
+`SshCommandBuilder`, so it gets neither `UserKnownHostsFile` nor
+`StrictHostKeyChecking`. The tunnels got both in the known-hosts work
+(`ssh/known_hosts.rs`); the host test did not.
+
+**Impact.** On a host Janus has never connected to, `janus-ssh host test
+<alias>` fails the way the tunnels used to: `ssh` has no known-hosts file
+it can write the new key into, so the answer is `Unreachable` even when the
+host is up. It reads as a network problem and is not one.
+
+**Workaround.** Connect once from a terminal (`ssh <alias>`) so the key
+lands in `~/.ssh/known_hosts`, which the test does read.
+
+**Possible fix.** Build the test's argv through `KnownHosts::ssh_options()`
+as well, so both paths agree on where the accepted keys live.
