@@ -348,15 +348,18 @@ installed.
 
 ## 17. The CI log endpoints need authentication
 
-**What it is.** `gh` is not authenticated on the development machine, and
-the public API returns 403 for the log endpoints. Run and job conclusions
-are readable unauthenticated; step logs are not.
+**What it is.** The public API returns 403 for the log endpoints. Run and
+job conclusions are readable unauthenticated; step logs are not. `gh` has
+to be logged in (`gh auth login`) to read a step log — the machine used
+for development is now authenticated, so this bites only on a fresh
+machine or an expired token.
 
 **Impact.** When CI goes red you can see *that* it failed, not *why*.
 
-**Workaround.** Verify locally first: `cargo test --locked
---no-default-features` (Rust) and `pnpm test:run` / `pnpm lint` (the
-frontend).
+**Workaround.** `gh auth login`, then
+`gh api repos/<owner>/<repo>/actions/jobs/<job-id>/logs`. Or verify
+locally first: `cargo test --locked --no-default-features` (Rust) and
+`pnpm test:run` / `pnpm lint` (the frontend).
 
 ## 18. A second `[[bin]]` would confuse the Tauri bundler
 
@@ -431,3 +434,99 @@ lands in `~/.ssh/known_hosts`, which the test does read.
 
 **Possible fix.** Build the test's argv through `KnownHosts::ssh_options()`
 as well, so both paths agree on where the accepted keys live.
+
+## 22. A V2 `profiles.json` cannot be read by an older janus-ssh
+
+**What it is.** `profiles.json` went from version 1 to version 2 when
+`Profile` gained `project_id`. An older build reads a version 2 file,
+gets `SchemaVersionTooNew` and refuses to load it — there is no downgrade.
+
+**Impact.** Once a build with the project view has written the file, the
+same data directory cannot be used with an older build any more.
+
+**Workaround.** Back up `profiles.json` first. To go back anyway, change
+`"version": 2` to `"version": 1` and delete the `project_id` key from
+every profile. `projects.json` can stay where it is — the old build never
+reads it.
+
+## 23. An empty project has no UI surface
+
+**What it is.** `groupProfilesByProject`
+(`src/features/profiles/grouping.ts`) drops a group with no profiles, and
+the project header — the only place the edit, reorder and delete buttons
+live — is drawn inside a group. There is no separate projects view: the
+routes are `/profiles`, `/hosts` and `/settings`. So a project that has
+no profiles is not on screen at all.
+
+**Impact.** A project created without profiles cannot be edited, reordered
+or deleted from the GUI. It can still be *filled*: profiles move into it
+from the profile editor or the multi-select bar, and once it has one it
+gets a header.
+
+**Workaround.** Move a profile into it (profile editor or the selection
+bar), then edit or delete it from the header. Or use the CLI:
+`janus-ssh project edit <name> --set …` and `janus-ssh project rm <name>`.
+
+## 24. `pnpm test:run` exits 1 on one unhandled rejection
+
+**What it is.** Every test file passes — 32 files, 151 tests — but the
+run ends with one unhandled rejection from `src/router.test.tsx`:
+
+```
+TypeError: RequestInit: Expected signal ("AbortSignal {}") to be an instance of AbortSignal.
+```
+
+It is a jsdom/undici cross-realm `AbortSignal` mismatch inside
+`@remix-run/router` (`createClientSideRequest`), not a failure of the
+test itself. The error predates the project work: the same error appears
+on a clean tree.
+
+**Impact.** `pnpm test:run` exits 1, so "the tests pass" has to be read as
+"every test file passes, one pre-existing error remains". CI's frontend
+job runs only `pnpm exec tsc --noEmit` and `pnpm build` — it never runs
+the test suite — so this is not a CI gate.
+
+**Workaround.** Read the summary, not the exit code: `Test Files 32
+passed (32)`, `Tests 151 passed (151)`, `Errors 1 error`. Fixing it means
+making jsdom's `AbortSignal` the same object undici sees (a vitest
+environment shim), which is a separate change.
+
+## 25. The installed Tailwind is not the pinned one, and CI is red over it
+
+**What it is.** `package.json` and `pnpm-lock.yaml` pin
+`tailwindcss@4.3.5`, but the installed `node_modules/tailwindcss` is
+3.4.19. The source is written for v3: `src/index.css` uses the
+`@tailwind base/components/utilities` directives and
+`tailwind.config.cjs` is a v3-shaped config.
+
+v4 moved the PostCSS plugin into its own package (`@tailwindcss/postcss`),
+so `postcss.config.cjs` — which names `tailwindcss` as the plugin — is
+wrong for the pinned version.
+
+**Impact.** This is not hypothetical: **CI has been red on `main` since the
+bump** (commit `e097ee9`, "deps: bump tailwindcss from 3.4.19 to 4.3.5" —
+its own CI run failed). Both the "Frontend typecheck + build" and the
+"Tauri build (macOS)" jobs fail with the same error, because both run
+`pnpm install --frozen-lockfile` and then `pnpm build`:
+
+```
+Error: [postcss] It looks like you're trying to use `tailwindcss` directly
+as a PostCSS plugin. The PostCSS plugin has moved to a separate package, so
+to continue using Tailwind CSS with PostCSS you'll need to install
+`@tailwindcss/postcss` and update your PostCSS configuration.
+```
+
+A local `pnpm build` still succeeds, because the installed tree is v3 —
+which is exactly the drift: local and CI build different code. Every
+Tailwind class in the app is affected, not just the new ones, and the
+colour tokens would have to be re-verified under v4.
+
+**Workaround.** Pick one version and make the tree match the lockfile.
+
+- *Stay on v3*: set `tailwindcss` back to `^3.4.19` in `package.json` and
+  re-lock. The source and `tailwind.config.cjs` are already v3-shaped.
+- *Move to v4*: install `@tailwindcss/postcss`, drop `tailwind.config.cjs`
+  in favour of `@import "tailwindcss"` plus `@theme` in CSS, and re-check
+  every colour class.
+
+Do not mix the two, and do not rely on a local build to prove CI is green.
