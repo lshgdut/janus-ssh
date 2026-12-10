@@ -6,6 +6,9 @@ export const qk = {
   tunnels: {
     all: ["tunnels"] as const,
   },
+  projects: {
+    all: ["projects"] as const,
+  },
   hosts: {
     all: ["hosts"] as const,
     resolved: (alias: string) => ["hosts", "resolved", alias] as const,
