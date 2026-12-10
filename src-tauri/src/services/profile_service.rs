@@ -34,6 +34,7 @@ impl ProfileService {
         ssh_host_alias: String,
         forwards: Vec<PortForward>,
         behavior: Behavior,
+        project_id: Option<Uuid>,
     ) -> Result<Profile, AppError> {
         let profile = Profile {
             id: Uuid::new_v4(),
@@ -41,6 +42,7 @@ impl ProfileService {
             ssh_host_alias,
             forwards,
             behavior,
+            project_id,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -96,6 +98,7 @@ impl ProfileService {
             ssh_host_alias: original.ssh_host_alias.clone(),
             forwards: original.forwards.clone(),
             behavior: original.behavior.clone(),
+            project_id: original.project_id,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

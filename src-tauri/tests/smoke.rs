@@ -21,6 +21,7 @@ fn profile_serializes_with_snake_case_keys() {
         ssh_host_alias: "example".into(),
         forwards: vec![],
         behavior: Behavior::default(),
+        project_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };

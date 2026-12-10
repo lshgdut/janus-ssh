@@ -2,6 +2,33 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// A project — a named group of profiles that belong together.
+///
+/// The membership lives on the profile (`Profile::project_id`), not here:
+/// a project is a label plus a place in the list, and deleting one only
+/// unbinds its profiles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: Uuid,
+    /// Unique across every project.
+    pub name: String,
+    /// One of [`PROJECT_COLORS`] — a token, not a hex value.
+    pub color: String,
+    pub description: Option<String>,
+    /// The project's place in the list; written only by `create` and `reorder`.
+    pub order: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// The colours a project may take.
+///
+/// Rust and the frontend share this vocabulary: the frontend maps a token
+/// to a CSS class, and the service rejects anything else.
+pub const PROJECT_COLORS: [&str; 8] = [
+    "slate", "blue", "green", "amber", "rose", "violet", "cyan", "orange",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: Uuid,
@@ -9,6 +36,12 @@ pub struct Profile {
     pub ssh_host_alias: String,
     pub forwards: Vec<PortForward>,
     pub behavior: Behavior,
+    /// The project this profile belongs to — `None` means "ungrouped".
+    ///
+    /// `#[serde(default)]` so a V1 `profiles.json` (which has no such key)
+    /// still loads.
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

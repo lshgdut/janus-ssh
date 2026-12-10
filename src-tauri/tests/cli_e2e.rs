@@ -147,7 +147,7 @@ fn the_profile_lifecycle_offline() {
 
     // --- the file on disk ---
     let json = read_json(&dir.path().join("profiles.json"));
-    assert_eq!(json["version"], 1, "the envelope is versioned: {json}");
+    assert_eq!(json["version"], 2, "the envelope is versioned: {json}");
     assert_eq!(json["profiles"][0]["name"], "alpha");
     assert_eq!(json["profiles"][0]["ssh_host_alias"], "example");
     assert_eq!(json["profiles"][0]["forwards"][0]["local_port"], 8080);

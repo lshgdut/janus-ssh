@@ -349,7 +349,17 @@ pub async fn dispatch(
         methods::LIST_PROFILES => encode(api::list_profiles(svc).await?)?,
         methods::CREATE_PROFILE => {
             let p: CreateProfileParams = serde_json::from_value(params)?;
-            encode(api::create_profile(svc, p.name, p.ssh_host_alias, p.forwards, p.behavior).await?)?
+            encode(
+                api::create_profile(
+                    svc,
+                    p.name,
+                    p.ssh_host_alias,
+                    p.forwards,
+                    p.behavior,
+                    p.project_id,
+                )
+                .await?,
+            )?
         }
         methods::UPDATE_PROFILE => {
             let p: UpdateProfileParams = serde_json::from_value(params)?;
@@ -465,6 +475,9 @@ struct CreateProfileParams {
     ssh_host_alias: String,
     forwards: Vec<PortForward>,
     behavior: Behavior,
+    /// `default` so a payload written before projects existed still decodes.
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

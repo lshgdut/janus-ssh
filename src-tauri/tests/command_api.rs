@@ -36,6 +36,7 @@ async fn create_then_list_profiles() {
         "example".into(),
         vec![],
         Behavior::default(),
+        None,
     )
     .await
     .unwrap();
@@ -49,7 +50,7 @@ async fn create_then_list_profiles() {
 #[tokio::test]
 async fn duplicate_profile_name_is_made_unique() {
     let (_dir, svc) = bootstrap().await;
-    let created = api::create_profile(&svc, "alpha".into(), "example".into(), vec![], Behavior::default())
+    let created = api::create_profile(&svc, "alpha".into(), "example".into(), vec![], Behavior::default(), None)
         .await
         .unwrap();
 
@@ -77,7 +78,7 @@ async fn start_tunnel_on_disabled_profile_returns_none() {
     let (_dir, svc) = bootstrap().await;
     let mut behavior = Behavior::default();
     behavior.enabled = false;
-    let created = api::create_profile(&svc, "off".into(), "example".into(), vec![], behavior)
+    let created = api::create_profile(&svc, "off".into(), "example".into(), vec![], behavior, None)
         .await
         .unwrap();
 

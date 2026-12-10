@@ -120,6 +120,7 @@ mod tests {
                 label: None,
             }],
             behavior: Behavior::default(),
+            project_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

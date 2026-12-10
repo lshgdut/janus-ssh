@@ -19,10 +19,18 @@ pub async fn create_profile(
     ssh_host_alias: String,
     forwards: Vec<PortForward>,
     behavior: Behavior,
+    project_id: Option<String>,
 ) -> Result<Profile, String> {
-    api::create_profile(state.inner(), name, ssh_host_alias, forwards, behavior)
-        .await
-        .map_err(|e| e.to_string())
+    api::create_profile(
+        state.inner(),
+        name,
+        ssh_host_alias,
+        forwards,
+        behavior,
+        project_id,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Tauri command: update an existing profile.
