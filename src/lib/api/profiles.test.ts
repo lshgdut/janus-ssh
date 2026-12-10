@@ -20,6 +20,39 @@ describe("listProfiles", () => {
     expect(result).toEqual([]);
     expect(invokeMock).toHaveBeenCalledWith("list_profiles");
   });
+
+  it("keeps project_id — zod must not strip the profile's project binding", async () => {
+    invokeMock.mockResolvedValueOnce([
+      {
+        id: "11111111-1111-1111-1111-111111111111",
+        name: "dev",
+        ssh_host_alias: "home",
+        forwards: [],
+        behavior: { enabled: true, auto_reconnect: true, auto_start: false },
+        project_id: "22222222-2222-2222-2222-222222222222",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+    ]);
+    const [profile] = await listProfiles();
+    expect(profile.project_id).toBe("22222222-2222-2222-2222-222222222222");
+  });
+
+  it("defaults project_id to null when the engine predates projects", async () => {
+    invokeMock.mockResolvedValueOnce([
+      {
+        id: "11111111-1111-1111-1111-111111111111",
+        name: "dev",
+        ssh_host_alias: "home",
+        forwards: [],
+        behavior: { enabled: true, auto_reconnect: true, auto_start: false },
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+    ]);
+    const [profile] = await listProfiles();
+    expect(profile.project_id).toBeNull();
+  });
 });
 
 describe("createProfile", () => {
@@ -81,9 +114,17 @@ describe("deleteProfile / duplicateProfile / updateProfile", () => {
       ssh_host_alias: "home",
       forwards: [],
       behavior: { enabled: true, auto_reconnect: true, auto_start: false },
+      project_id: "22222222-2222-2222-2222-222222222222",
       created_at: "2026-01-01T00:00:00Z",
       updated_at: "2026-01-01T00:00:00Z",
     });
     expect(invokeMock.mock.calls[0][0]).toBe("update_profile");
+    // The project binding travels with the update — dropping it would
+    // silently ungroup the profile on the Rust side.
+    expect(invokeMock.mock.calls[0][1]).toEqual({
+      profile: expect.objectContaining({
+        project_id: "22222222-2222-2222-2222-222222222222",
+      }),
+    });
   });
 });

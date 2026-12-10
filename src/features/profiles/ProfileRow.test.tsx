@@ -11,6 +11,7 @@ const profile = {
   ssh_host_alias: "home",
   forwards: [],
   behavior: { enabled: true, auto_reconnect: true, auto_start: false },
+  project_id: null,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 };
