@@ -1,7 +1,7 @@
 use crate::domain::Profile;
 use crate::error::AppError;
 use crate::persistence::atomic_json_store::AtomicJsonStore;
-use crate::schema_version::{ProfileEnvelope, SchemaVersion};
+use crate::schema_version::{migrate_profiles, resolve, ProfileEnvelope, SchemaVersion};
 use async_trait::async_trait;
 
 const PROFILES_FILE: &str = "profiles.json";
@@ -34,27 +34,11 @@ impl ProfileDAO for JsonProfileDAO {
             Err(e) => return Err(e),
         };
 
-        let current = SchemaVersion::CURRENT.as_i32();
-        match SchemaVersion::from_i32(envelope.version) {
-            // A known version, and the one we expect.
-            Some(v) if v == SchemaVersion::CURRENT => Ok(envelope.profiles),
-            // A known but older version — the migration chain would run here.
-            // No migration exists yet, so refuse rather than misread the file.
-            Some(_) => Err(AppError::SchemaVersionTooOld {
-                found: envelope.version,
-                supported: current,
-            }),
-            // Unknown version above CURRENT → written by a newer app.
-            None if envelope.version > current => Err(AppError::SchemaVersionTooNew {
-                found: envelope.version,
-                supported: current,
-            }),
-            // Unknown version below CURRENT → we cannot know what it means.
-            None => Err(AppError::SchemaVersionTooOld {
-                found: envelope.version,
-                supported: current,
-            }),
-        }
+        // A known version at or below CURRENT loads — an older one goes
+        // through the migration chain. Unknown, or newer than this build
+        // understands, is refused rather than misread.
+        let version = resolve(envelope.version, SchemaVersion::CURRENT.as_i32())?;
+        Ok(migrate_profiles(version, envelope.profiles))
     }
 
     async fn upsert(&self, profile: &Profile) -> Result<(), AppError> {

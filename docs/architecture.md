@@ -103,10 +103,11 @@ vocabulary lives in `ipc/mod.rs`'s `method` module.
 │               DAOs                           │  ← persistence
 │                                               │
 │   ProfileDAO    → profiles.json    (envelope)│
+│   ProjectDAO    → projects.json    (envelope)│
 │   SettingsDAO   → settings.json    (plain)   │
 │   ManagedPIDDAO → managed_pids.json (plain)  │
 │                                               │
-│   All three go through AtomicJsonStore:      │
+│   All four go through AtomicJsonStore:        │
 │   - atomic write (tmp + fsync + rename)      │
 │   - backup rotation (rolling 10)             │
 │   - a per-path mutex                          │
@@ -143,17 +144,22 @@ engine.
 
 ```
 <data_dir>/
-├── profiles.json       { "version": 1, "updated_at": "…", "profiles": [ … ] }
+├── profiles.json       { "version": 2, "updated_at": "…", "profiles": [ … ] }
+├── projects.json       { "version": 1, "updated_at": "…", "projects": [ … ] }
 ├── settings.json       the settings — plain
 ├── managed_pids.json   the pid registry — plain
 ├── backups/            the rolling backups
 └── run/                engine.lock, engine.json, engine.sock
 ```
 
-**Only `profiles.json` is wrapped in an envelope.** `ProfileEnvelope`
-(`schema_version.rs:49`) is `{ version, updated_at, profiles }`: the payload
-lives under the named `profiles` key, and `version` and `updated_at` have
-defaults, so a hand-written file without them still loads.
+**`profiles.json` and `projects.json` are wrapped in an envelope.**
+`ProfileEnvelope` (`schema_version.rs`) is `{ version, updated_at, profiles }`
+and `ProjectEnvelope` is `{ version, updated_at, projects }`: the payload
+lives under the named key, and `version` and `updated_at` have defaults, so
+a hand-written file without them still loads. `profiles.json` has a
+migration chain (`migrate_profiles`) — a V1 file loads and is brought up to
+V2, which added `Profile::project_id`. `projects.json` has only ever had
+one version, so it has no chain.
 `settings.json` and `managed_pids.json` are stored **plain** — no envelope,
 no version, no migration chain.
 
@@ -179,7 +185,7 @@ React 18 + TypeScript + Vite + Tailwind + TanStack Query. State flow:
 3. **`Tunnel.markStopping()/markStopped()` single convention** — all stop-path state writes go through these helpers
 4. **`stopAll()` preserves diagnostics** — `.error` and `.stopped` tunnels keep their `lastError` / `stoppedAt`
 5. **Atomic JSON persistence** — `tmp + fsync + rename` + rolling backups, never corrupt on crash
-6. **Schema envelope** — `ProfileEnvelope { version, updated_at, profiles }`, and **only** `profiles.json` carries one; `settings.json` and `managed_pids.json` are plain
+6. **Schema envelope** — `ProfileEnvelope { version, updated_at, profiles }` and `ProjectEnvelope { version, updated_at, projects }`; `settings.json` and `managed_pids.json` are plain
 
 ## Cross-cutting concerns
 

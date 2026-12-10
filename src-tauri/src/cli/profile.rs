@@ -103,6 +103,7 @@ impl Writer {
         ssh_host_alias: String,
         forwards: Vec<PortForward>,
         behavior: Behavior,
+        project_id: Option<Uuid>,
     ) -> Result<Profile, AppError> {
         match self {
             Writer::Engine(link) => {
@@ -114,13 +115,16 @@ impl Writer {
                             "ssh_host_alias": ssh_host_alias,
                             "forwards": forwards,
                             "behavior": behavior,
+                            "project_id": project_id,
                         }),
                     )
                     .await?;
                 decode(value)
             }
             Writer::Offline { service, .. } => {
-                service.create(name, ssh_host_alias, forwards, behavior).await
+                service
+                    .create(name, ssh_host_alias, forwards, behavior, project_id)
+                    .await
             }
         }
     }
@@ -282,6 +286,7 @@ async fn add(
             editable.ssh_host_alias,
             forwards,
             editable.behavior,
+            None,
         )
         .await
     {

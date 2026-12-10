@@ -31,11 +31,13 @@ pub async fn create_profile(
     ssh_host_alias: String,
     forwards: Vec<PortForward>,
     behavior: Behavior,
+    project_id: Option<String>,
 ) -> Result<Profile, AppError> {
+    let project_id: Option<Uuid> = project_id.as_deref().map(parse_uuid).transpose()?;
     svc.profile_service
         .write()
         .await
-        .create(name, ssh_host_alias, forwards, behavior)
+        .create(name, ssh_host_alias, forwards, behavior, project_id)
         .await
 }
 
