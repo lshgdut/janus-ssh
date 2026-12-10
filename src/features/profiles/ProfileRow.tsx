@@ -12,6 +12,11 @@ interface Props {
   /** The tunnel's state, as the engine reports it. A profile that was
    *  never started has no entry in the engine's map — that is "Stopped". */
   state?: TunnelState;
+  /** Multi-select — the selection bar moves the selected profiles at once.
+   *  Accepted but not rendered yet: the checkbox lands with the selection
+   *  bar, the next task's work. */
+  selected?: boolean;
+  onSelect?: (id: string, selected: boolean) => void;
   onStart: (id: string) => void;
   onStop: (id: string) => void;
   onEdit?: (profile: Profile) => void;
