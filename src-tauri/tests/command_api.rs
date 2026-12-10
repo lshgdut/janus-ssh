@@ -89,6 +89,163 @@ async fn start_tunnel_on_disabled_profile_returns_none() {
     assert!(tunnel.is_none());
 }
 
+#[tokio::test]
+async fn projects_round_trip_through_the_command_layer() {
+    let (_dir, svc) = bootstrap().await;
+
+    let a = api::create_project(&svc, "payments".into(), "blue".into(), Some("prod".into()))
+        .await
+        .unwrap();
+    let b = api::create_project(&svc, "data".into(), "green".into(), None)
+        .await
+        .unwrap();
+
+    let all = api::list_projects(&svc).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, a.id);
+    assert_eq!(all[0].description.as_deref(), Some("prod"));
+
+    // 重排
+    api::reorder_projects(&svc, vec![b.id.to_string(), a.id.to_string()])
+        .await
+        .unwrap();
+    let all = api::list_projects(&svc).await.unwrap();
+    assert_eq!(all[0].id, b.id);
+
+    // 删掉一个
+    api::delete_project(&svc, &a.id.to_string()).await.unwrap();
+    assert_eq!(api::list_projects(&svc).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn assign_profiles_moves_a_profile_into_a_project() {
+    let (_dir, svc) = bootstrap().await;
+    let project = api::create_project(&svc, "payments".into(), "blue".into(), None)
+        .await
+        .unwrap();
+    let profile = api::create_profile(
+        &svc,
+        "alpha".into(),
+        "example".into(),
+        vec![],
+        Behavior::default(),
+        Some(project.id.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(profile.project_id, Some(project.id));
+
+    // 移出项目
+    api::assign_profiles(&svc, None, vec![profile.id.to_string()])
+        .await
+        .unwrap();
+    let all = api::list_profiles(&svc).await.unwrap();
+    assert_eq!(all[0].project_id, None);
+}
+
+#[tokio::test]
+async fn start_project_only_touches_the_profiles_of_that_project() {
+    let (_dir, svc) = bootstrap().await;
+    let project = api::create_project(&svc, "payments".into(), "blue".into(), None)
+        .await
+        .unwrap();
+    let other = api::create_project(&svc, "data".into(), "green".into(), None)
+        .await
+        .unwrap();
+
+    // 两个 profile 都禁用 —— 这样不需要真的起 ssh，也能验证「只碰组内」。
+    let mut disabled = Behavior::default();
+    disabled.enabled = false;
+    let mine = api::create_profile(
+        &svc,
+        "mine".into(),
+        "example".into(),
+        vec![],
+        disabled.clone(),
+        Some(project.id.to_string()),
+    )
+    .await
+    .unwrap();
+    let theirs = api::create_profile(
+        &svc,
+        "theirs".into(),
+        "example".into(),
+        vec![],
+        disabled,
+        Some(other.id.to_string()),
+    )
+    .await
+    .unwrap();
+
+    let report = api::start_project(&svc, &project.id.to_string()).await.unwrap();
+    assert_eq!(report.skipped, vec!["mine".to_string()]);
+    assert!(report.changed.is_empty());
+    assert!(report.failed.is_empty());
+    // 另一个项目的 profile 不在报告里。
+    assert!(!report.skipped.contains(&"theirs".to_string()));
+    assert!(svc.tunnel_service.get(&theirs.id).await.is_none());
+    assert!(svc.tunnel_service.get(&mine.id).await.is_none());
+}
+
+#[tokio::test]
+async fn project_commands_reject_malformed_ids() {
+    let (_dir, svc) = bootstrap().await;
+    assert!(matches!(
+        api::delete_project(&svc, "not-a-uuid").await.unwrap_err(),
+        AppError::Validation { .. }
+    ));
+    assert!(matches!(
+        api::assign_profiles(&svc, Some("not-a-uuid".into()), vec![]).await.unwrap_err(),
+        AppError::Validation { .. }
+    ));
+}
+
+/// A profile may not be created against a project that does not exist.
+///
+/// Otherwise the profile carries a dangling `project_id`: it shows up as
+/// "ungrouped" in the UI and can never be unbound by deleting the project.
+#[tokio::test]
+async fn create_profile_rejects_an_unknown_project() {
+    let (_dir, svc) = bootstrap().await;
+    let unknown = Uuid::new_v4();
+    let err = api::create_profile(
+        &svc,
+        "alpha".into(),
+        "example".into(),
+        vec![],
+        Behavior::default(),
+        Some(unknown.to_string()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::ProjectNotFound { .. }), "got: {err:?}");
+    assert!(api::list_profiles(&svc).await.unwrap().is_empty());
+}
+
+/// The same check on the update path — the client sends the whole profile.
+#[tokio::test]
+async fn update_profile_rejects_an_unknown_project() {
+    let (_dir, svc) = bootstrap().await;
+    let mut profile = api::create_profile(
+        &svc,
+        "alpha".into(),
+        "example".into(),
+        vec![],
+        Behavior::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    profile.project_id = Some(Uuid::new_v4());
+    let err = api::update_profile(&svc, profile.clone()).await.unwrap_err();
+    assert!(matches!(err, AppError::ProjectNotFound { .. }), "got: {err:?}");
+
+    // The write did not happen — the profile is still ungrouped.
+    let all = api::list_profiles(&svc).await.unwrap();
+    assert_eq!(all[0].project_id, None);
+}
+
 /// A settings store whose writes always fail.
 struct FailingSettingsDAO;
 

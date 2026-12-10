@@ -1008,10 +1008,22 @@ impl TunnelService {
     /// Every profile goes through [`TunnelService::stop`], so a user-requested
     /// stop stays a user-requested stop and auto-reconnect cannot bring it
     /// back. Only the live ones are stopped; the rest are skipped.
+    ///
+    /// A profile that does not exist is **failed**, exactly as in
+    /// [`TunnelService::start_many`] — the two halves of a batch have to
+    /// agree on what an unknown id means.
     pub async fn stop_many(self: &Arc<Self>, ids: &[Uuid]) -> Result<RunReport, AppError> {
         let mut report = RunReport::default();
         for id in ids {
-            let name = self.profile_name(id).await;
+            let profile = { self.profile_service.read().await.get(id).await };
+            let Some(profile) = profile else {
+                report.failed.push(RunFailure {
+                    name: id.to_string(),
+                    error: format!("profile not found: {id}"),
+                });
+                continue;
+            };
+            let name = profile.name;
             let state = self.get(id).await.map(|t| t.state);
             if !matches!(
                 state,
