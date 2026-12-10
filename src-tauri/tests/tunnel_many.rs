@@ -81,6 +81,7 @@ async fn start_many_reports_changed_skipped_and_failed() {
     assert_eq!(report.skipped, vec!["off".to_string()]);
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].name, unknown.to_string());
+    assert_eq!(report.failed[0].error, format!("profile not found: {unknown}"));
 
     // 已经在跑的不重复拉起。
     let again = svc.tunnel_service.start_many(&[up.id]).await.unwrap();
@@ -102,6 +103,10 @@ async fn start_many_reports_changed_skipped_and_failed() {
     assert!(stopped.skipped.is_empty());
     assert_eq!(stopped.failed.len(), 1);
     assert_eq!(stopped.failed[0].name, unknown.to_string());
+    assert_eq!(
+        stopped.failed[0].error,
+        format!("profile not found: {unknown}")
+    );
 
     std::env::remove_var("JANUS_SSH_BIN");
 }
