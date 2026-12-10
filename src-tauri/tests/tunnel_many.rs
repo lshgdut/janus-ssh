@@ -96,5 +96,12 @@ async fn start_many_reports_changed_skipped_and_failed() {
     let stopped = svc.tunnel_service.stop_many(&[up.id]).await.unwrap();
     assert_eq!(stopped.changed, vec!["up".to_string()]);
 
+    // 不存在的 profile 在 start_many 和 stop_many 里是同一回事：都算失败。
+    let stopped = svc.tunnel_service.stop_many(&[unknown]).await.unwrap();
+    assert!(stopped.changed.is_empty());
+    assert!(stopped.skipped.is_empty());
+    assert_eq!(stopped.failed.len(), 1);
+    assert_eq!(stopped.failed[0].name, unknown.to_string());
+
     std::env::remove_var("JANUS_SSH_BIN");
 }

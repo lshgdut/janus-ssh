@@ -9,7 +9,7 @@
 //! run this server, and the daemon has no Tauri event loop at all.
 
 use crate::commands::api;
-use crate::domain::{Behavior, PortForward, Profile, TunnelState};
+use crate::domain::{Behavior, PortForward, Profile, Project, TunnelState};
 use crate::error::AppError;
 use crate::ipc::endpoint::{Endpoint, ENDPOINT_VERSION};
 use crate::ipc::method as methods;
@@ -328,6 +328,13 @@ fn is_mutating(method: &str) -> bool {
             | methods::UPDATE_PROFILE
             | methods::DELETE_PROFILE
             | methods::DUPLICATE_PROFILE
+            | methods::CREATE_PROJECT
+            | methods::UPDATE_PROJECT
+            | methods::DELETE_PROJECT
+            | methods::REORDER_PROJECTS
+            | methods::ASSIGN_PROFILES
+            | methods::START_PROJECT
+            | methods::STOP_PROJECT
             | methods::START_TUNNEL
             | methods::STOP_TUNNEL
             | methods::STOP_ALL_TUNNELS
@@ -372,6 +379,35 @@ pub async fn dispatch(
         methods::DUPLICATE_PROFILE => {
             let p: IdParams = serde_json::from_value(params)?;
             encode(api::duplicate_profile(svc, &p.id).await?)?
+        }
+        methods::LIST_PROJECTS => encode(api::list_projects(svc).await?)?,
+        methods::CREATE_PROJECT => {
+            let p: CreateProjectParams = serde_json::from_value(params)?;
+            encode(api::create_project(svc, p.name, p.color, p.description).await?)?
+        }
+        methods::UPDATE_PROJECT => {
+            let p: UpdateProjectParams = serde_json::from_value(params)?;
+            encode(api::update_project(svc, p.project).await?)?
+        }
+        methods::DELETE_PROJECT => {
+            let p: IdParams = serde_json::from_value(params)?;
+            encode(api::delete_project(svc, &p.id).await?)?
+        }
+        methods::REORDER_PROJECTS => {
+            let p: ReorderProjectsParams = serde_json::from_value(params)?;
+            encode(api::reorder_projects(svc, p.ordered_ids).await?)?
+        }
+        methods::ASSIGN_PROFILES => {
+            let p: AssignProfilesParams = serde_json::from_value(params)?;
+            encode(api::assign_profiles(svc, p.project_id, p.profile_ids).await?)?
+        }
+        methods::START_PROJECT => {
+            let p: ProjectIdParams = serde_json::from_value(params)?;
+            encode(api::start_project(svc, &p.project_id).await?)?
+        }
+        methods::STOP_PROJECT => {
+            let p: ProjectIdParams = serde_json::from_value(params)?;
+            encode(api::stop_project(svc, &p.project_id).await?)?
         }
         methods::LIST_TUNNELS => encode(api::list_tunnels(svc).await?)?,
         methods::START_TUNNEL => {
@@ -503,6 +539,38 @@ struct AliasParams {
 #[derive(serde::Deserialize)]
 struct UpdateSettingsParams {
     settings: AppSettings,
+}
+
+#[derive(serde::Deserialize)]
+struct CreateProjectParams {
+    name: String,
+    color: String,
+    /// `default` so a payload written before descriptions existed still decodes.
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct UpdateProjectParams {
+    project: Project,
+}
+
+#[derive(serde::Deserialize)]
+struct ReorderProjectsParams {
+    ordered_ids: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct AssignProfilesParams {
+    /// `None` takes the profiles out of their project.
+    #[serde(default)]
+    project_id: Option<String>,
+    profile_ids: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ProjectIdParams {
+    project_id: String,
 }
 
 fn set_file_permissions(path: &Path, mode: u32) -> Result<(), AppError> {

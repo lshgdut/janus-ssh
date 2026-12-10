@@ -64,6 +64,14 @@ pub mod method {
     pub const UPDATE_PROFILE: &str = "update_profile";
     pub const DELETE_PROFILE: &str = "delete_profile";
     pub const DUPLICATE_PROFILE: &str = "duplicate_profile";
+    pub const LIST_PROJECTS: &str = "list_projects";
+    pub const CREATE_PROJECT: &str = "create_project";
+    pub const UPDATE_PROJECT: &str = "update_project";
+    pub const DELETE_PROJECT: &str = "delete_project";
+    pub const REORDER_PROJECTS: &str = "reorder_projects";
+    pub const ASSIGN_PROFILES: &str = "assign_profiles";
+    pub const START_PROJECT: &str = "start_project";
+    pub const STOP_PROJECT: &str = "stop_project";
     pub const LIST_TUNNELS: &str = "list_tunnels";
     pub const START_TUNNEL: &str = "start_tunnel";
     pub const STOP_TUNNEL: &str = "stop_tunnel";
