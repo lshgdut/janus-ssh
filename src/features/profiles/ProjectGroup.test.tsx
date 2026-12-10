@@ -89,6 +89,14 @@ describe("ProjectGroup", () => {
     expect(screen.getByRole("button", { name: /stop all/i })).toBeDisabled();
   });
 
+  it("stops every member of the group when one is running", async () => {
+    const props = renderGroup({ stateOf: () => "Running" });
+    const stopAll = screen.getByRole("button", { name: /stop all/i });
+    expect(stopAll).not.toBeDisabled();
+    await userEvent.click(stopAll);
+    expect(props.onStopAll).toHaveBeenCalled();
+  });
+
   it("wires the project actions", async () => {
     const props = renderGroup();
     await userEvent.click(header().getByRole("button", { name: /^edit$/i }));
@@ -104,6 +112,8 @@ describe("ProjectGroup", () => {
     await userEvent.click(header().getByRole("button", { name: /^delete$/i }));
     expect(screen.getByText(/go back to Ungrouped/i)).toBeInTheDocument();
     const dialog = await screen.findByRole("dialog");
+    // 先问，再删 —— 打开对话框不等于删除。
+    expect(props.onDeleteProject).not.toHaveBeenCalled();
     await userEvent.click(
       within(dialog).getByRole("button", { name: /^delete$/i, hidden: false })
     );

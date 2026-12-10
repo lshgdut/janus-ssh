@@ -6,28 +6,44 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { HoverTip } from "@/components/ui/hover-tip";
 import { ProfileRow } from "./ProfileRow";
 import type { ProfileGroup as Group } from "./grouping";
+import { ACTIVE } from "./states";
 import type { Profile, TunnelState } from "@/lib/schemas";
 
-/** The dot in front of a project's name — one class per colour token. */
+/**
+ * The dot in front of a project's name — one class per colour token.
+ *
+ * All eight tokens resolve to eight pairwise-distinct colours, in the light
+ * theme and in the dark one:
+ *
+ *   slate  bg-fg-3          #65656e / #9a9aa2
+ *   blue   bg-[#3b82f6]     #3b82f6
+ *   green  bg-success       #16a34a / #4ade80
+ *   amber  bg-[#eab308]     #eab308 / #facc15  (dark: bg-[#facc15])
+ *   rose   bg-danger        #dc2626 / #f87171
+ *   violet bg-[#8b5cf6]     #8b5cf6
+ *   cyan   bg-[#06b6d4]     #06b6d4
+ *   orange bg-[#f97316]     #f97316
+ *
+ * Two rules shape the table:
+ *
+ *   - No token borrows `--action-bg`. The theme colour is reserved for the
+ *     `--action-*` and `--ring` slots (see src/index.css), and the project
+ *     dot is not an action.
+ *   - `blue` and `orange` used to be the same pixel (#f97316): `blue` was
+ *     `bg-action` and `orange` was a literal #f97316. `amber` was
+ *     `--warning` (#d97706), only a shade away from the orange in the light
+ *     theme, so it takes its own hex too.
+ */
 export const PROJECT_COLOR_CLASS: Record<string, string> = {
   slate: "bg-fg-3",
-  blue: "bg-action",
+  blue: "bg-[#3b82f6]",
   green: "bg-success",
-  amber: "bg-warning",
+  amber: "bg-[#eab308] dark:bg-[#facc15]",
   rose: "bg-danger",
   violet: "bg-[#8b5cf6]",
   cyan: "bg-[#06b6d4]",
   orange: "bg-[#f97316]",
 };
-
-/** The states in which a tunnel may have a process of its own. */
-const ACTIVE: TunnelState[] = [
-  "Running",
-  "Starting",
-  "Reconnecting",
-  "Stopping",
-  "Error",
-];
 
 interface Props {
   group: Group;
