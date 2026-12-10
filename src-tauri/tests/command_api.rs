@@ -187,6 +187,72 @@ async fn start_project_only_touches_the_profiles_of_that_project() {
     assert!(svc.tunnel_service.get(&mine.id).await.is_none());
 }
 
+/// A project that does not exist is an error, not an empty batch.
+///
+/// If the check were dropped, `start_project` on a deleted project would
+/// return a *successful* empty report and the frontend would say
+/// "started 0 tunnels" instead of reporting the failure.
+#[tokio::test]
+async fn start_and_stop_project_reject_an_unknown_project() {
+    let (_dir, svc) = bootstrap().await;
+    let missing = Uuid::new_v4().to_string();
+    assert!(matches!(
+        api::start_project(&svc, &missing).await.unwrap_err(),
+        AppError::ProjectNotFound { .. }
+    ));
+    assert!(matches!(
+        api::stop_project(&svc, &missing).await.unwrap_err(),
+        AppError::ProjectNotFound { .. }
+    ));
+}
+
+/// `stop_project` on a project whose members are all disabled reports them
+/// as skipped — the same shape as the start path, and it still only
+/// touches the profiles of *that* project.
+#[tokio::test]
+async fn stop_project_only_touches_the_profiles_of_that_project() {
+    let (_dir, svc) = bootstrap().await;
+    let project = api::create_project(&svc, "payments".into(), "blue".into(), None)
+        .await
+        .unwrap();
+    let other = api::create_project(&svc, "data".into(), "green".into(), None)
+        .await
+        .unwrap();
+
+    // 两个 profile 都禁用 —— 没有真的隧道在跑，停止就是「没什么可停」。
+    let mut disabled = Behavior::default();
+    disabled.enabled = false;
+    let mine = api::create_profile(
+        &svc,
+        "mine".into(),
+        "example".into(),
+        vec![],
+        disabled.clone(),
+        Some(project.id.to_string()),
+    )
+    .await
+    .unwrap();
+    let theirs = api::create_profile(
+        &svc,
+        "theirs".into(),
+        "example".into(),
+        vec![],
+        disabled,
+        Some(other.id.to_string()),
+    )
+    .await
+    .unwrap();
+
+    let report = api::stop_project(&svc, &project.id.to_string()).await.unwrap();
+    assert_eq!(report.skipped, vec!["mine".to_string()]);
+    assert!(report.changed.is_empty());
+    assert!(report.failed.is_empty());
+    // 另一个项目的 profile 不在报告里。
+    assert!(!report.skipped.contains(&"theirs".to_string()));
+    assert!(svc.tunnel_service.get(&theirs.id).await.is_none());
+    assert!(svc.tunnel_service.get(&mine.id).await.is_none());
+}
+
 #[tokio::test]
 async fn project_commands_reject_malformed_ids() {
     let (_dir, svc) = bootstrap().await;
