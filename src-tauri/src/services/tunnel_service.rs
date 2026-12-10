@@ -1,4 +1,4 @@
-use crate::domain::{Tunnel, TunnelState};
+use crate::domain::{RunFailure, RunReport, Tunnel, TunnelState};
 use crate::error::AppError;
 use crate::services::managed_pid_service::ManagedPIDService;
 use crate::services::profile_service::ProfileService;
@@ -951,6 +951,86 @@ impl TunnelService {
             Some(e) => Err(e),
             None => Ok(stopped),
         }
+    }
+
+    /// Start the tunnels of several profiles — one after the other.
+    ///
+    /// Every profile goes through [`TunnelService::start`], so the engine
+    /// invariants (`generations`, `user_requested_stop`) hold exactly as they
+    /// do for a single start. Nothing here spawns ssh itself.
+    ///
+    /// A profile that is already up (or on its way up, or on its way down)
+    /// is **skipped**, not started again — a second process would orphan the
+    /// first. A disabled profile is skipped too: the engine starts it
+    /// silently, and reporting it as started would be a lie.
+    ///
+    /// One failure does not stop the batch: the reason goes into the report
+    /// and the next profile is tried.
+    pub async fn start_many(self: &Arc<Self>, ids: &[Uuid]) -> Result<RunReport, AppError> {
+        let mut report = RunReport::default();
+        for id in ids {
+            let profile = { self.profile_service.read().await.get(id).await };
+            let Some(profile) = profile else {
+                report.failed.push(RunFailure {
+                    name: id.to_string(),
+                    error: format!("profile not found: {id}"),
+                });
+                continue;
+            };
+            if !profile.behavior.enabled {
+                report.skipped.push(profile.name);
+                continue;
+            }
+            let state = self.get(id).await.map(|t| t.state);
+            if matches!(
+                state,
+                Some(TunnelState::Running)
+                    | Some(TunnelState::Starting)
+                    | Some(TunnelState::Reconnecting)
+                    | Some(TunnelState::Stopping)
+            ) {
+                report.skipped.push(profile.name);
+                continue;
+            }
+            match self.start(*id).await {
+                Ok(()) => report.changed.push(profile.name),
+                Err(e) => report.failed.push(RunFailure {
+                    name: profile.name,
+                    error: e.to_string(),
+                }),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Stop the tunnels of several profiles — one after the other.
+    ///
+    /// Every profile goes through [`TunnelService::stop`], so a user-requested
+    /// stop stays a user-requested stop and auto-reconnect cannot bring it
+    /// back. Only the live ones are stopped; the rest are skipped.
+    pub async fn stop_many(self: &Arc<Self>, ids: &[Uuid]) -> Result<RunReport, AppError> {
+        let mut report = RunReport::default();
+        for id in ids {
+            let name = self.profile_name(id).await;
+            let state = self.get(id).await.map(|t| t.state);
+            if !matches!(
+                state,
+                Some(TunnelState::Running)
+                    | Some(TunnelState::Starting)
+                    | Some(TunnelState::Reconnecting)
+            ) {
+                report.skipped.push(name);
+                continue;
+            }
+            match self.stop(*id).await {
+                Ok(()) => report.changed.push(name),
+                Err(e) => report.failed.push(RunFailure {
+                    name,
+                    error: e.to_string(),
+                }),
+            }
+        }
+        Ok(report)
     }
 }
 

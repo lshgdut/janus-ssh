@@ -216,3 +216,22 @@ pub struct ManagedPID {
     pub profile_id: Uuid,
     pub started_at: DateTime<Utc>,
 }
+
+/// One profile whose start/stop did not work, and why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunFailure {
+    pub name: String,
+    pub error: String,
+}
+
+/// What a batch start/stop did.
+///
+/// `changed` — the profiles that were actually started (or stopped).
+/// `skipped` — the ones that were already in the target state, disabled, or
+/// nothing to do. `failed` — the ones that refused, with the reason.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunReport {
+    pub changed: Vec<String>,
+    pub skipped: Vec<String>,
+    pub failed: Vec<RunFailure>,
+}
