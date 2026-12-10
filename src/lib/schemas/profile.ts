@@ -23,6 +23,9 @@ export const ProfileSchema = z.object({
   ssh_host_alias: z.string(),
   forwards: z.array(PortForwardSchema),
   behavior: BehaviorSchema,
+  // `default(null)` so a profile from an engine that predates projects
+  // (no such key) still parses.
+  project_id: z.string().uuid().nullable().default(null),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });
