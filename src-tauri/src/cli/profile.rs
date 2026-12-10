@@ -9,7 +9,7 @@ use crate::cli::engine_link::EngineLink;
 use crate::cli::forwards::{parse_assignment, parse_forward_spec, Assignment};
 use crate::cli::output::{json_line, render_table};
 use crate::cli::owner::Owner;
-use crate::cli::resolve::find_profile;
+use crate::cli::resolve::{find_profile, resolve_project};
 use crate::cli::{block_on, decode, CliOutcome};
 use crate::domain::{Behavior, PortForward, Profile};
 use crate::error::AppError;
@@ -29,15 +29,16 @@ use uuid::Uuid;
 pub fn run(cmd: ProfileCommand) -> CliOutcome {
     block_on(async move {
         match cmd {
-            ProfileCommand::List { json } => list(json).await,
+            ProfileCommand::List { json, project } => list(json, project).await,
             ProfileCommand::Show { target, json } => show(&target, json).await,
             ProfileCommand::Add {
                 name,
                 host,
                 forward,
                 set,
+                project,
                 json,
-            } => add(name, host, forward, set, json).await,
+            } => add(name, host, forward, set, project, json).await,
             ProfileCommand::Edit {
                 target,
                 set,
@@ -184,6 +185,9 @@ struct Editable {
     name: String,
     ssh_host_alias: String,
     behavior: Behavior,
+    /// The `--project` / `--set project=` value, unresolved: an empty string
+    /// means "no project".
+    project: Option<String>,
 }
 
 impl Editable {
@@ -193,6 +197,7 @@ impl Editable {
             name: profile.name.clone(),
             ssh_host_alias: profile.ssh_host_alias.clone(),
             behavior: profile.behavior.clone(),
+            project: profile.project_id.map(|id| id.to_string()),
         }
     }
 
@@ -204,10 +209,12 @@ impl Editable {
             Assignment::BehaviorEnabled(v) => self.behavior.enabled = v,
             Assignment::BehaviorAutoReconnect(v) => self.behavior.auto_reconnect = v,
             Assignment::BehaviorAutoStart(v) => self.behavior.auto_start = v,
+            Assignment::Project(v) => self.project = Some(v),
         }
     }
 
-    /// Copy the fields back into a profile.
+    /// Copy the fields back into a profile — the project is resolved by the
+    /// caller, which knows the project list.
     fn write_back(self, profile: &mut Profile) {
         profile.name = self.name;
         profile.ssh_host_alias = self.ssh_host_alias;
@@ -216,15 +223,33 @@ impl Editable {
 }
 
 /// `profile list` — every profile, as a table.
-async fn list(json: bool) -> CliOutcome {
-    match crate::cli::load_profiles().await {
-        Ok(profiles) => CliOutcome::ok(if json {
-            crate::cli::profiles_json(&profiles)
-        } else {
-            crate::cli::profiles_table(&profiles)
-        }),
-        Err(e) => CliOutcome::error(&e),
-    }
+async fn list(json: bool, project: Option<String>) -> CliOutcome {
+    let profiles = match crate::cli::load_profiles().await {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    let profiles = match project {
+        None => profiles,
+        Some(target) => {
+            let projects = match crate::cli::load_projects().await {
+                Ok(p) => p,
+                Err(e) => return CliOutcome::error(&e),
+            };
+            let id = match resolve_project(&projects, &target) {
+                Ok(id) => id,
+                Err(e) => return CliOutcome::error(&e),
+            };
+            profiles
+                .into_iter()
+                .filter(|p| p.project_id == Some(id))
+                .collect()
+        }
+    };
+    CliOutcome::ok(if json {
+        crate::cli::profiles_json(&profiles)
+    } else {
+        crate::cli::profiles_table(&profiles)
+    })
 }
 
 /// `profile show <target>` — one profile in detail.
@@ -252,6 +277,7 @@ async fn add(
     host: String,
     forward_specs: Vec<String>,
     set: Vec<String>,
+    project: Option<String>,
     json: bool,
 ) -> CliOutcome {
     let mut forwards: Vec<PortForward> = Vec::new();
@@ -266,6 +292,7 @@ async fn add(
         name,
         ssh_host_alias: host,
         behavior: Behavior::default(),
+        project: None,
     };
     // Every assignment is validated before anything is written — a typo in
     // `--set` must not reach the engine.
@@ -280,13 +307,20 @@ async fn add(
         Ok(w) => w,
         Err(e) => return CliOutcome::error(&e),
     };
+    // `--project` names the project; `--set project=` says the same thing in
+    // the assignment vocabulary. The flag wins when both are given.
+    let project_raw = project.or(editable.project.clone());
+    let project_id = match resolve_project_option(project_raw).await {
+        Ok(id) => id,
+        Err(e) => return CliOutcome::error(&e),
+    };
     match writer
         .create(
             editable.name,
             editable.ssh_host_alias,
             forwards,
             editable.behavior,
-            None,
+            project_id,
         )
         .await
     {
@@ -343,7 +377,17 @@ async fn edit(
     for assignment in assignments {
         editable.apply(assignment);
     }
+    // The project is resolved by the caller — it needs the project list, and
+    // `write_back` consumes the editable fields.
+    let project_assignment = editable.project.clone();
     editable.write_back(&mut profile);
+
+    if let Some(raw) = project_assignment {
+        profile.project_id = match resolve_project_option(Some(raw)).await {
+            Ok(id) => id,
+            Err(e) => return CliOutcome::error(&e),
+        };
+    }
 
     for port in &remove_forward {
         let before = profile.forwards.len();
@@ -358,6 +402,23 @@ async fn edit(
         Ok(()) => profile_outcome(&profile, json, "updated"),
         Err(e) => CliOutcome::error(&e),
     }
+}
+
+/// Resolve a `--project` value against the projects on disk.
+///
+/// An empty string means "no project" — that is how `profile edit --set
+/// project=` takes a profile out of its project.
+///
+/// The value is resolved against the project list rather than parsed as a
+/// UUID: a name that matches nothing is an error here, so the CLI can never
+/// write a dangling `project_id`.
+async fn resolve_project_option(raw: Option<String>) -> Result<Option<Uuid>, AppError> {
+    let Some(target) = raw else { return Ok(None) };
+    if target.trim().is_empty() {
+        return Ok(None);
+    }
+    let projects = crate::cli::load_projects().await?;
+    resolve_project(&projects, &target).map(Some)
 }
 
 /// `profile rm <target>` — delete a profile.

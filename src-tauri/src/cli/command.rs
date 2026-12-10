@@ -41,6 +41,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ProfileCommand,
     },
+    /// Manage projects.
+    Project {
+        #[command(subcommand)]
+        cmd: ProjectCommand,
+    },
     /// Manage tunnels.
     Tunnel {
         #[command(subcommand)]
@@ -77,6 +82,9 @@ pub enum ProfileCommand {
         /// Emit JSON instead of a table.
         #[arg(long)]
         json: bool,
+        /// Only the profiles of this project (name or UUID).
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Show one profile in detail.
     Show {
@@ -101,6 +109,9 @@ pub enum ProfileCommand {
         /// Set a scalar field, e.g. `behavior.auto_reconnect=false`.
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
+        /// Put the new profile in this project (name or UUID).
+        #[arg(long)]
+        project: Option<String>,
         /// Emit JSON instead of a table.
         #[arg(long)]
         json: bool,
@@ -216,4 +227,76 @@ pub enum DaemonCommand {
     },
     /// Stop the daemon.
     Stop,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProjectCommand {
+    /// List all projects.
+    List {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one project in detail.
+    Show {
+        /// Project name or UUID.
+        target: String,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a project.
+    Add {
+        /// Project name.
+        #[arg(long)]
+        name: String,
+        /// One of: slate, blue, green, amber, rose, violet, cyan, orange.
+        #[arg(long, default_value = "slate")]
+        color: String,
+        /// An optional note shown next to the name.
+        #[arg(long)]
+        description: Option<String>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Modify a project.
+    Edit {
+        /// Project name or UUID.
+        target: String,
+        /// Set a scalar field, e.g. `name=prod`.
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a project. The profiles in it go back to "ungrouped".
+    Rm {
+        /// Project name or UUID.
+        target: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Move profiles into a project.
+    Assign {
+        /// Project name or UUID.
+        target: String,
+        /// Profile names or UUIDs.
+        #[arg(required = true)]
+        profiles: Vec<String>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take profiles out of their project.
+    Unassign {
+        /// Profile names or UUIDs.
+        #[arg(required = true)]
+        profiles: Vec<String>,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
 }

@@ -25,7 +25,7 @@ fn no_args_is_not_a_cli_invocation() {
 
 #[test]
 fn known_subcommands_are_cli_invocations() {
-    for cmd in ["profile", "tunnel", "settings", "host", "daemon", "serve"] {
+    for cmd in ["profile", "project", "tunnel", "settings", "host", "daemon", "serve"] {
         let argv = vec!["janus-ssh".to_string(), cmd.to_string()];
         assert!(
             janus_ssh_lib::cli::is_cli_invocation(&argv),

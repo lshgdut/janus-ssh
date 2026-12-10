@@ -25,6 +25,11 @@ pub enum Field {
     BehaviorEnabled,
     BehaviorAutoReconnect,
     BehaviorAutoStart,
+    /// The project a profile belongs to — a name or a UUID.
+    ///
+    /// A **string** field, not a boolean: the value is resolved against the
+    /// project list by the caller, which is the only place that knows it.
+    Project,
 }
 
 impl Field {
@@ -35,6 +40,7 @@ impl Field {
         Field::BehaviorEnabled,
         Field::BehaviorAutoReconnect,
         Field::BehaviorAutoStart,
+        Field::Project,
     ];
 
     /// The key that names this field.
@@ -45,6 +51,7 @@ impl Field {
             Field::BehaviorEnabled => "behavior.enabled",
             Field::BehaviorAutoReconnect => "behavior.auto_reconnect",
             Field::BehaviorAutoStart => "behavior.auto_start",
+            Field::Project => "project",
         }
     }
 
@@ -80,6 +87,9 @@ pub enum Assignment {
     BehaviorEnabled(bool),
     BehaviorAutoReconnect(bool),
     BehaviorAutoStart(bool),
+    /// The project a profile belongs to — the raw name or UUID, resolved
+    /// against the project list by the caller.
+    Project(String),
 }
 
 /// Parse a forward spec.
@@ -177,6 +187,7 @@ pub fn parse_assignment(raw: &str) -> Result<Assignment, AppError> {
             Ok(Assignment::BehaviorAutoReconnect(read_boolean(field, &value)?))
         }
         Field::BehaviorAutoStart => Ok(Assignment::BehaviorAutoStart(read_boolean(field, &value)?)),
+        Field::Project => Ok(Assignment::Project(value)),
     }
 }
 
