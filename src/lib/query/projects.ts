@@ -37,7 +37,9 @@ function reportToast(t: T, report: RunReport, doneKey: string, name: string) {
     toast.error(
       t("projects.runFailed", {
         count: report.failed.length,
-        names: report.failed.map((f) => `${f.name}（${f.error}）`).join("、"),
+        names: report.failed
+          .map((f) => t("projects.failureItem", { name: f.name, error: f.error }))
+          .join(t("projects.listSeparator")),
       }),
     );
   }
