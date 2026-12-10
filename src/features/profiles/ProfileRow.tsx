@@ -6,6 +6,7 @@ import { Chip, type ChipProps } from "@/components/ui/chip";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { HoverTip } from "@/components/ui/hover-tip";
 import type { Profile, TunnelState } from "@/lib/schemas";
+import { ACTIVE, BUSY } from "./states";
 
 interface Props {
   profile: Profile;
@@ -23,18 +24,6 @@ interface Props {
   onDuplicate?: (id: string) => void;
   onDelete?: (id: string) => void;
 }
-
-/** The states in which a tunnel process may be alive. */
-const ACTIVE: TunnelState[] = [
-  "Running",
-  "Starting",
-  "Reconnecting",
-  "Stopping",
-  "Error",
-];
-
-/** The states in which a start would be refused by the engine. */
-const BUSY: TunnelState[] = ["Running", "Starting", "Reconnecting", "Stopping"];
 
 /** The state as a chip: soft background, matching text colour. */
 const CHIP: Record<TunnelState, ChipProps["tone"]> = {
