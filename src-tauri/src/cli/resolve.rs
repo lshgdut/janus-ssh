@@ -1,6 +1,6 @@
 //! Resolve a CLI target (profile name or UUID) to a profile id.
 
-use crate::domain::Profile;
+use crate::domain::{Profile, Project};
 use crate::error::AppError;
 use uuid::Uuid;
 
@@ -53,4 +53,36 @@ pub fn find_profile<'a>(
         .ok_or_else(|| AppError::ProfileNotFound {
             id: id.to_string(),
         })
+}
+
+/// Resolve `target` against `projects` — a UUID or an exact project name.
+///
+/// The same shape as [`resolve_target`], with the project's own error: a
+/// name that matches nothing is [`AppError::ProjectNotFound`], not a
+/// profile error.
+pub fn resolve_project(projects: &[Project], target: &str) -> Result<Uuid, AppError> {
+    if let Ok(id) = Uuid::parse_str(target) {
+        if projects.iter().any(|p| p.id == id) {
+            return Ok(id);
+        }
+        return Err(AppError::ProjectNotFound {
+            id: target.to_string(),
+        });
+    }
+    projects
+        .iter()
+        .find(|p| p.name == target)
+        .map(|p| p.id)
+        .ok_or_else(|| AppError::ProjectNotFound {
+            id: target.to_string(),
+        })
+}
+
+/// The same as [`resolve_project`], but hands back the project itself.
+pub fn find_project<'a>(projects: &'a [Project], target: &str) -> Result<&'a Project, AppError> {
+    let id = resolve_project(projects, target)?;
+    projects
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| AppError::ProjectNotFound { id: id.to_string() })
 }

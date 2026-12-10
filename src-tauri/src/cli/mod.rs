@@ -16,15 +16,17 @@ pub mod host;
 pub mod output;
 pub mod owner;
 pub mod profile;
+pub mod project;
 pub mod resolve;
 pub mod settings;
 pub mod tunnel;
 
-use crate::domain::{ManagedPID, Profile, Tunnel, TunnelState};
+use crate::domain::{ManagedPID, Profile, Project, Tunnel, TunnelState};
 use crate::error::AppError;
 use crate::ipc::method as methods;
 use crate::persistence::managed_pid_dao::ManagedPIDDAO;
 use crate::persistence::profile_dao::ProfileDAO;
+use crate::persistence::project_dao::ProjectDAO;
 use clap::Parser;
 use serde_json::Value;
 
@@ -212,7 +214,9 @@ fn message_of(err: &AppError) -> String {
 }
 
 /// Subcommand names that mean "this is a CLI invocation".
-const CLI_COMMANDS: &[&str] = &["profile", "tunnel", "settings", "host", "daemon", "serve"];
+const CLI_COMMANDS: &[&str] = &[
+    "profile", "project", "tunnel", "settings", "host", "daemon", "serve",
+];
 
 /// Does this argv mean "run the CLI" rather than "launch the GUI"?
 ///
@@ -267,6 +271,7 @@ pub fn run(argv: Vec<String>) -> CliOutcome {
 
     let mut outcome = match cli.command {
         command::Command::Profile { cmd } => crate::cli::profile::run(cmd),
+        command::Command::Project { cmd } => crate::cli::project::run(cmd),
         command::Command::Tunnel { cmd } => crate::cli::tunnel::run(cmd),
         command::Command::Settings { cmd } => crate::cli::settings::run(cmd),
         command::Command::Host { cmd } => crate::cli::host::run(cmd),
@@ -296,12 +301,21 @@ fn wants_json(cmd: &command::Command) -> bool {
     use command::*;
     match cmd {
         Command::Profile { cmd } => match cmd {
-            ProfileCommand::List { json }
+            ProfileCommand::List { json, .. }
             | ProfileCommand::Show { json, .. }
             | ProfileCommand::Add { json, .. }
             | ProfileCommand::Edit { json, .. }
             | ProfileCommand::Duplicate { json, .. } => *json,
             ProfileCommand::Rm { .. } => false,
+        },
+        Command::Project { cmd } => match cmd {
+            ProjectCommand::List { json }
+            | ProjectCommand::Show { json, .. }
+            | ProjectCommand::Add { json, .. }
+            | ProjectCommand::Edit { json, .. }
+            | ProjectCommand::Assign { json, .. }
+            | ProjectCommand::Unassign { json, .. } => *json,
+            ProjectCommand::Rm { .. } => false,
         },
         Command::Tunnel { cmd } => match cmd {
             TunnelCommand::Start { json, .. }
@@ -401,6 +415,27 @@ pub async fn load_profiles() -> Result<Vec<Profile>, AppError> {
             let dir = crate::app_paths::app_data_dir();
             let store = crate::persistence::atomic_json_store::AtomicJsonStore::new(&dir).await?;
             crate::persistence::profile_dao::JsonProfileDAO::new(store)
+                .load_all()
+                .await
+        }
+    }
+}
+
+/// Load the projects — through a running engine, or straight off the disk.
+///
+/// The engine is the authority when it is there; without one the files are
+/// all there is. The read-only commands use this — they do not write, so
+/// they do not need the engine lock.
+pub async fn load_projects() -> Result<Vec<Project>, AppError> {
+    match engine_link::EngineLink::open_existing().await? {
+        Some(mut link) => {
+            let value = link.call(methods::LIST_PROJECTS, serde_json::json!({})).await?;
+            decode(value)
+        }
+        None => {
+            let dir = crate::app_paths::app_data_dir();
+            let store = crate::persistence::atomic_json_store::AtomicJsonStore::new(&dir).await?;
+            crate::persistence::project_dao::JsonProjectDAO::new(store)
                 .load_all()
                 .await
         }
