@@ -109,7 +109,11 @@ impl ProjectService {
     /// Put the projects in the given order — `order` becomes `0..n-1`.
     ///
     /// The list must name **every** project exactly once: a partial list
-    /// would silently drop the projects it left out.
+    /// would silently drop the projects it left out. A list of the right
+    /// length that names something else is the same mistake seen from the
+    /// other side — an id that is not a project at all — so it is a
+    /// `Validation` error too, and the message names the offending id
+    /// (spec §2.1: 多一个、少一个都报 `Validation`).
     pub async fn reorder(&mut self, ordered_ids: Vec<Uuid>) -> Result<(), AppError> {
         let mut seen: HashSet<Uuid> = HashSet::new();
         for id in &ordered_ids {
@@ -135,7 +139,9 @@ impl ProjectService {
                 .iter()
                 .find(|p| p.id == *id)
                 .cloned()
-                .ok_or_else(|| AppError::ProjectNotFound { id: id.to_string() })?;
+                .ok_or_else(|| AppError::Validation {
+                    issues: vec![format!("unknown project: {id}")],
+                })?;
             project.order = index as i32;
             next.push(project);
         }
@@ -150,16 +156,21 @@ impl ProjectService {
     /// moving it to another leaves the old one. A profile that is already
     /// where it is asked to be is skipped, so a no-op move never rewrites
     /// `updated_at`.
+    ///
+    /// Answers **how many profiles were actually moved** — not how many were
+    /// asked for. A caller that reports the count it was given would say
+    /// "assigned 1 profile(s)" for a move that moved nothing.
     pub async fn assign_profiles(
         &mut self,
         project_id: Option<Uuid>,
         profile_ids: Vec<Uuid>,
-    ) -> Result<(), AppError> {
+    ) -> Result<usize, AppError> {
         if let Some(id) = project_id {
             if self.get(&id).await.is_none() {
                 return Err(AppError::ProjectNotFound { id: id.to_string() });
             }
         }
+        let mut moved = 0usize;
         for profile_id in profile_ids {
             let mut profile = {
                 let profiles = self.profile_service.read().await;
@@ -174,8 +185,9 @@ impl ProjectService {
             profile.project_id = project_id;
             profile.updated_at = Utc::now();
             self.profile_service.write().await.update(profile).await?;
+            moved += 1;
         }
-        Ok(())
+        Ok(moved)
     }
 
     /// Delete a project. **The profiles stay** — they go back to "ungrouped".

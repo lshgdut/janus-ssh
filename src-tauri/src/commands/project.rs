@@ -52,12 +52,15 @@ pub async fn reorder_projects(
 }
 
 /// Tauri command: move profiles into a project (`None` takes them out).
+///
+/// Answers how many profiles were **actually** moved — a profile that is
+/// already in the target project is skipped. The frontend ignores the payload.
 #[tauri::command]
 pub async fn assign_profiles(
     state: State<'_, ServicesContainer>,
     project_id: Option<String>,
     profile_ids: Vec<String>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     api::assign_profiles(state.inner(), project_id, profile_ids)
         .await
         .map_err(|e| e.to_string())

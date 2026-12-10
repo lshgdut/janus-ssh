@@ -213,5 +213,46 @@ fn the_profile_commands_without_an_engine() {
         );
     }
 
+    // --- 悬空的 project_id 不阻塞无关的编辑 ---
+    // 读侧把「指向不存在的项目」当成未分组、不报错；`profile edit` 改一个不相干
+    // 的字段时也不该把它重新解析一遍，然后以 project not found 死掉 —— 唯一的
+    // 出路只剩 `--set project=`。
+    let ghost = "8f1c0a2e-6b2f-4f0e-9a4c-1d2e3f4a5b6c";
+    let raw = std::fs::read_to_string(dir.path().join("profiles.json")).unwrap();
+    let mut envelope: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let dangling = envelope["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["name"] == "json-demo")
+        .expect("json-demo is in the file");
+    dangling["project_id"] = serde_json::Value::String(ghost.into());
+    std::fs::write(
+        dir.path().join("profiles.json"),
+        serde_json::to_string_pretty(&envelope).unwrap(),
+    )
+    .unwrap();
+
+    let edited = run_argv(&[
+        "profile",
+        "edit",
+        "json-demo",
+        "--set",
+        "behavior.auto_reconnect=false",
+    ]);
+    assert_eq!(edited.exit_code, 0, "stderr: {}", edited.stderr);
+
+    // 编辑生效了，project_id 原样留着。
+    let raw = std::fs::read_to_string(dir.path().join("profiles.json")).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let kept = written["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "json-demo")
+        .expect("the profile is still there");
+    assert_eq!(kept["behavior"]["auto_reconnect"], false);
+    assert_eq!(kept["project_id"], ghost, "the dangling id is untouched");
+
     std::env::remove_var("JANUS_DATA_DIR");
 }

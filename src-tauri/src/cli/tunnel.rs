@@ -9,9 +9,12 @@
 use crate::cli::command::TunnelCommand;
 use crate::cli::engine_link::{acquire_write_lock, ensure_engine, EngineLink};
 use crate::cli::output::{json_line, render_table};
-use crate::cli::resolve::find_profile;
-use crate::cli::{block_on, decode, load_managed_pids, load_profiles, tunnel_is_running, CliOutcome};
-use crate::domain::{ManagedPID, Profile, Tunnel, TunnelState};
+use crate::cli::resolve::{find_profile, find_project};
+use crate::cli::{
+    block_on, decode, load_managed_pids, load_profiles, load_projects, tunnel_is_running,
+    CliOutcome,
+};
+use crate::domain::{ManagedPID, Profile, Project, RunReport, Tunnel, TunnelState};
 use crate::error::AppError;
 use crate::ipc::method as methods;
 use serde_json::Value;
@@ -26,13 +29,31 @@ use uuid::Uuid;
 pub fn run(cmd: TunnelCommand) -> CliOutcome {
     block_on(async move {
         match cmd {
-            TunnelCommand::Start { target, json } => start(&target, json).await,
-            TunnelCommand::Stop { target, json } => stop(&target, json).await,
+            TunnelCommand::Start { target, project, json } => {
+                match (target, project) {
+                    (Some(target), None) => start(&target, json).await,
+                    (None, Some(project)) => start_project(&project, json).await,
+                    // clap refuses both at once (`conflicts_with`); this is
+                    // the belt to that pair of braces.
+                    _ => CliOutcome::usage(TARGET_USAGE),
+                }
+            }
+            TunnelCommand::Stop { target, project, json } => {
+                match (target, project) {
+                    (Some(target), None) => stop(&target, json).await,
+                    (None, Some(project)) => stop_project(&project, json).await,
+                    _ => CliOutcome::usage(TARGET_USAGE),
+                }
+            }
             TunnelCommand::StopAll { json } => stop_all(json).await,
             TunnelCommand::Status { json } => status(json).await,
         }
     })
 }
+
+/// What `tunnel start` / `tunnel stop` expect: one profile, or one project.
+const TARGET_USAGE: &str =
+    "expected a profile (name or UUID) or --project <name|id>";
 
 /// `tunnel start <target>` — start a tunnel.
 async fn start(target: &str, json: bool) -> CliOutcome {
@@ -280,6 +301,128 @@ async fn stop(target: &str, json: bool) -> CliOutcome {
             }
         }
         Err(e) => CliOutcome::error(&e),
+    }
+}
+
+/// `tunnel start --project <name|id>` — start every tunnel of a project.
+///
+/// The group start goes through the engine's own `start_project`, which
+/// walks [`crate::services::tunnel_service::TunnelService::start_many`] —
+/// one profile after the other, through the same invariants a single start
+/// goes through. Nothing here spawns ssh.
+async fn start_project(target: &str, json: bool) -> CliOutcome {
+    // The project is resolved *first*: a name that does not exist must not
+    // start a daemon (the same rule `tunnel start <profile>` follows).
+    let project = match resolve_project(target).await {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    // No engine yet? Start one — this is the command that needs a live
+    // engine (spec §4.3).
+    let mut link = match ensure_engine().await {
+        Ok(l) => l,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    let value = match link
+        .call(
+            methods::START_PROJECT,
+            serde_json::json!({ "project_id": project.id.to_string() }),
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    project_report(&project.name, value, "started", json)
+}
+
+/// `tunnel stop --project <name|id>` — stop every tunnel of a project.
+///
+/// The group stop goes through the engine's own `stop_project`, so a
+/// user-requested stop stays a user-requested stop and auto-reconnect cannot
+/// bring a tunnel back.
+async fn stop_project(target: &str, json: bool) -> CliOutcome {
+    let project = match resolve_project(target).await {
+        Ok(p) => p,
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    // Never start a daemon just to stop something: without an engine there
+    // is nothing to stop (spec §7.2).
+    let mut link = match EngineLink::open_existing().await {
+        Ok(Some(link)) => link,
+        Ok(None) => return project_not_running(&project.name, json),
+        Err(e) => return CliOutcome::error(&e),
+    };
+
+    let value = match link
+        .call(
+            methods::STOP_PROJECT,
+            serde_json::json!({ "project_id": project.id.to_string() }),
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    project_report(&project.name, value, "stopped", json)
+}
+
+/// The project a `--project` value names.
+///
+/// [`crate::cli::load_projects`] answers from a running engine when there is
+/// one and from the files when there is not — a name that matches nothing is
+/// [`AppError::ProjectNotFound`], a runtime error (exit code 1).
+async fn resolve_project(target: &str) -> Result<Project, AppError> {
+    let projects = load_projects().await?;
+    find_project(&projects, target).cloned()
+}
+
+/// The answer of a group start/stop — the engine's `RunReport`, summarized.
+///
+/// Every failure is printed with its reason: a report that only counted them
+/// would leave the user without the one thing they need to act on. With
+/// `--json` the report itself goes out, unchanged.
+///
+/// A project with no profiles is not an error — the engine answers with an
+/// empty report, and so does this.
+fn project_report(name: &str, value: Value, verb: &str, json: bool) -> CliOutcome {
+    let report: RunReport = match decode(value) {
+        Ok(report) => report,
+        Err(e) => return CliOutcome::error(&e),
+    };
+    if json {
+        return CliOutcome::ok(json_line(
+            &serde_json::to_value(&report).unwrap_or(Value::Null),
+        ));
+    }
+    let mut out = format!(
+        "{verb} {} profile(s) in {name}, skipped {}, failed {}\n",
+        report.changed.len(),
+        report.skipped.len(),
+        report.failed.len()
+    );
+    for failure in &report.failed {
+        out.push_str(&format!("  {}: {}\n", failure.name, failure.error));
+    }
+    CliOutcome::ok(out)
+}
+
+/// Stopping a project without an engine: nothing is running, so nothing is
+/// stopped.
+///
+/// Idempotent on purpose, exactly like `tunnel stop` of a profile that is
+/// not running — a script may call it without asking `status` first (spec
+/// §7.2).
+fn project_not_running(name: &str, json: bool) -> CliOutcome {
+    if json {
+        CliOutcome::ok(json_line(
+            &serde_json::to_value(RunReport::default()).unwrap_or(Value::Null),
+        ))
+    } else {
+        CliOutcome::ok(format!("project \"{name}\" has no running tunnels\n"))
     }
 }
 

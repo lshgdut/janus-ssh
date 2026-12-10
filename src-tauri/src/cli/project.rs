@@ -143,18 +143,29 @@ impl Writer {
         }
     }
 
-    async fn assign(&mut self, project_id: Option<Uuid>, ids: Vec<Uuid>) -> Result<(), AppError> {
+    /// Move profiles into a project — answering how many were **moved**.
+    ///
+    /// The count comes from the engine (or the service): a profile that is
+    /// already in the target project is skipped, so the number of ids the
+    /// user typed is not the number of profiles that moved.
+    async fn assign(
+        &mut self,
+        project_id: Option<Uuid>,
+        ids: Vec<Uuid>,
+    ) -> Result<usize, AppError> {
         match self {
-            Writer::Engine(link) => link
-                .call(
-                    methods::ASSIGN_PROFILES,
-                    serde_json::json!({
-                        "project_id": project_id.map(|id| id.to_string()),
-                        "profile_ids": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
-                    }),
-                )
-                .await
-                .map(|_| ()),
+            Writer::Engine(link) => {
+                let value = link
+                    .call(
+                        methods::ASSIGN_PROFILES,
+                        serde_json::json!({
+                            "project_id": project_id.map(|id| id.to_string()),
+                            "profile_ids": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+                        }),
+                    )
+                    .await?;
+                Ok(value.as_u64().unwrap_or(0) as usize)
+            }
             Writer::Offline { projects, .. } => projects.assign_profiles(project_id, ids).await,
         }
     }
@@ -204,6 +215,11 @@ async fn add(
     description: Option<String>,
     json: bool,
 ) -> CliOutcome {
+    // The name is trimmed here, exactly as `project edit --set name=` trims
+    // it: a project literally named `" payments"` cannot be found again —
+    // `project show payments` resolves by exact name — and the service only
+    // rejects a name that is empty *after* trimming.
+    let name = name.trim().to_string();
     let mut writer = match Writer::acquire().await {
         Ok(w) => w,
         Err(e) => return CliOutcome::error(&e),
@@ -308,7 +324,7 @@ async fn assign(target: String, profile_targets: Vec<String>, json: bool) -> Cli
         Err(e) => return CliOutcome::error(&e),
     };
     match writer.assign(Some(project.id), ids).await {
-        Ok(()) => assign_outcome(&project.name, profile_targets.len(), json, "assigned"),
+        Ok(moved) => assign_outcome(&project.name, moved, json, "assigned"),
         Err(e) => CliOutcome::error(&e),
     }
 }
@@ -328,7 +344,7 @@ async fn unassign(profile_targets: Vec<String>, json: bool) -> CliOutcome {
         Err(e) => return CliOutcome::error(&e),
     };
     match writer.assign(None, ids).await {
-        Ok(()) => assign_outcome("ungrouped", profile_targets.len(), json, "unassigned"),
+        Ok(moved) => assign_outcome("ungrouped", moved, json, "unassigned"),
         Err(e) => CliOutcome::error(&e),
     }
 }
@@ -350,6 +366,11 @@ fn project_outcome(project: &Project, json: bool, verb: &str) -> CliOutcome {
     }
 }
 
+/// The answer to `project assign` / `project unassign`.
+///
+/// `count` is the number of profiles that were **moved**, not the number the
+/// user named: a profile that is already where it is asked to be is skipped,
+/// and reporting it as moved would claim a change that did not happen.
 fn assign_outcome(name: &str, count: usize, json: bool, verb: &str) -> CliOutcome {
     if json {
         CliOutcome::ok(json_line(&serde_json::json!({

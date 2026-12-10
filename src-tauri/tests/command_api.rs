@@ -74,6 +74,45 @@ async fn duplicate_profile_rejects_malformed_id() {
     assert!(matches!(err, janus_ssh_lib::error::AppError::Validation { .. }));
 }
 
+/// A copy may not inherit a `project_id` that names no project.
+///
+/// The copy takes the original's `project_id` verbatim, so a dangling id
+/// propagates — and the copy is then a profile that shows up as "ungrouped"
+/// and can never be unbound by deleting the project. `create_profile` and
+/// `update_profile` already refuse such an id; this is the third door.
+#[tokio::test]
+async fn duplicate_profile_rejects_an_unknown_project() {
+    let (_dir, svc) = bootstrap().await;
+    let mut profile = api::create_profile(
+        &svc,
+        "alpha".into(),
+        "example".into(),
+        vec![],
+        Behavior::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // A dangling `project_id`, written the way a hand-edited file or crash
+    // residue would leave one: through the service, which does not validate
+    // it (`api::update_profile` does, and would refuse to write it).
+    profile.project_id = Some(Uuid::new_v4());
+    svc.profile_service
+        .write()
+        .await
+        .update(profile.clone())
+        .await
+        .unwrap();
+
+    let err = api::duplicate_profile(&svc, &profile.id.to_string())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::ProjectNotFound { .. }), "got: {err:?}");
+    // The copy was not written.
+    assert_eq!(api::list_profiles(&svc).await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn start_tunnel_on_disabled_profile_returns_none() {
     let (_dir, svc) = bootstrap().await;
@@ -135,12 +174,19 @@ async fn assign_profiles_moves_a_profile_into_a_project() {
     .unwrap();
     assert_eq!(profile.project_id, Some(project.id));
 
-    // 移出项目
-    api::assign_profiles(&svc, None, vec![profile.id.to_string()])
+    // 移出项目 —— 命令层把「真的移动了几个」带回来。
+    let moved = api::assign_profiles(&svc, None, vec![profile.id.to_string()])
         .await
         .unwrap();
+    assert_eq!(moved, 1);
     let all = api::list_profiles(&svc).await.unwrap();
     assert_eq!(all[0].project_id, None);
+
+    // 再移一次：它已经在组外了，一个都没动。
+    let moved = api::assign_profiles(&svc, None, vec![profile.id.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(moved, 0);
 }
 
 #[tokio::test]

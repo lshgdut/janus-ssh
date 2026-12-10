@@ -25,6 +25,22 @@ fn the_project_commands_without_an_engine() {
     let add = run_argv(&["project", "add", "--name", "payments", "--color", "blue"]);
     assert_eq!(add.exit_code, 0, "stderr: {}", add.stderr);
 
+    // --- add：名字前后的空格被 trim 掉 ---
+    // 不 trim 的话，项目就叫 `" padded"`，而 `project show padded` 按名字精确
+    // 匹配，永远找不到它。
+    let padded = run_argv(&["project", "add", "--name", " padded ", "--color", "amber"]);
+    assert_eq!(padded.exit_code, 0, "stderr: {}", padded.stderr);
+    let shown = run_argv(&["project", "show", "padded"]);
+    assert_eq!(shown.exit_code, 0, "stderr: {}", shown.stderr);
+    assert!(
+        shown.stdout.contains("name: padded\n"),
+        "stdout: {}",
+        shown.stdout
+    );
+    // 重名检查也按 trim 之后的名字算。
+    let dup_padded = run_argv(&["project", "add", "--name", " padded ", "--color", "rose"]);
+    assert_eq!(dup_padded.exit_code, 1, "stderr: {}", dup_padded.stderr);
+
     // --- 颜色不在色板里 → 用法错误（2）---
     let bad = run_argv(&["project", "add", "--name", "nope", "--color", "chartreuse"]);
     assert_eq!(bad.exit_code, 2, "stderr: {}", bad.stderr);
@@ -42,6 +58,20 @@ fn the_project_commands_without_an_engine() {
     // --- assign：移进项目 ---
     let assign = run_argv(&["project", "assign", "payments", "demo"]);
     assert_eq!(assign.exit_code, 0, "stderr: {}", assign.stderr);
+    assert!(
+        assign.stdout.contains("assigned 1 profile(s)"),
+        "stdout: {}",
+        assign.stdout
+    );
+
+    // --- 再 assign 一次：demo 已经在 payments 里，一个都没动 ——
+    // 报的是「真的移动了几个」，不是「用户点名了几个」。
+    let again = run_argv(&["project", "assign", "payments", "demo", "--json"]);
+    assert_eq!(again.exit_code, 0, "stderr: {}", again.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(again.stdout.trim()).unwrap();
+    assert_eq!(parsed["verb"], "assigned");
+    assert_eq!(parsed["project"], "payments");
+    assert_eq!(parsed["count"], 0, "stdout: {}", again.stdout);
 
     // --- profile list --project 只列该项目的 ---
     let filtered = run_argv(&["profile", "list", "--project", "payments"]);
@@ -58,6 +88,12 @@ fn the_project_commands_without_an_engine() {
     assert_eq!(unassign.exit_code, 0, "stderr: {}", unassign.stderr);
     let filtered = run_argv(&["profile", "list", "--project", "payments"]);
     assert!(!filtered.stdout.contains("demo"), "stdout: {}", filtered.stdout);
+
+    // --- 再 unassign 一次：demo 已经不在任何项目里，一个都没动 ---
+    let again = run_argv(&["project", "unassign", "demo", "--json"]);
+    assert_eq!(again.exit_code, 0, "stderr: {}", again.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(again.stdout.trim()).unwrap();
+    assert_eq!(parsed["count"], 0, "stdout: {}", again.stdout);
 
     // --- profile add --project：新建时直接放进项目 ---
     let grouped = run_argv(&[

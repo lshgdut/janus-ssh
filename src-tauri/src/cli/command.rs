@@ -153,18 +153,26 @@ pub enum ProfileCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum TunnelCommand {
-    /// Start a tunnel.
+    /// Start a tunnel — one profile, or every profile of a project.
     Start {
         /// Profile name or UUID.
-        target: String,
+        target: Option<String>,
+        /// Start every profile of this project (name or UUID) instead of one
+        /// profile.
+        #[arg(long, value_name = "NAME|ID", conflicts_with = "target")]
+        project: Option<String>,
         /// Emit JSON instead of a table.
         #[arg(long)]
         json: bool,
     },
-    /// Stop a tunnel.
+    /// Stop a tunnel — one profile, or every profile of a project.
     Stop {
         /// Profile name or UUID.
-        target: String,
+        target: Option<String>,
+        /// Stop every profile of this project (name or UUID) instead of one
+        /// profile.
+        #[arg(long, value_name = "NAME|ID", conflicts_with = "target")]
+        project: Option<String>,
         /// Emit JSON instead of a table.
         #[arg(long)]
         json: bool,
@@ -275,7 +283,8 @@ pub enum ProjectCommand {
     Rm {
         /// Project name or UUID.
         target: String,
-        /// Do not ask for confirmation.
+        /// Required — this command never asks for confirmation, and it
+        /// refuses to delete without this flag.
         #[arg(long)]
         yes: bool,
     },

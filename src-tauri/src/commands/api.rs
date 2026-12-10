@@ -84,6 +84,28 @@ pub async fn delete_profile(svc: &ServicesContainer, id: &str) -> Result<(), App
 
 pub async fn duplicate_profile(svc: &ServicesContainer, id: &str) -> Result<Profile, AppError> {
     let uuid = parse_uuid(id)?;
+    // The copy takes the original's `project_id` verbatim, so the original
+    // is checked the same way `create_profile` / `update_profile` check
+    // theirs: without it a dangling id propagates to the copy, and the copy
+    // is then a profile that can never be unbound by deleting the project.
+    //
+    // **The two locks are never held together.** `assign_profiles` takes
+    // `project_service.write()` and then `profile_service.read()`; nesting
+    // them the other way round here would be a deadlock waiting to happen.
+    let original = {
+        let profiles = svc.profile_service.read().await;
+        profiles
+            .get(&uuid)
+            .await
+            .ok_or_else(|| AppError::ProfileNotFound { id: uuid.to_string() })?
+    };
+    if let Some(project_id) = original.project_id {
+        if svc.project_service.read().await.get(&project_id).await.is_none() {
+            return Err(AppError::ProjectNotFound {
+                id: project_id.to_string(),
+            });
+        }
+    }
     svc.profile_service.write().await.duplicate(&uuid).await
 }
 
@@ -199,11 +221,16 @@ pub async fn reorder_projects(
     svc.project_service.write().await.reorder(ids).await
 }
 
+/// Move profiles into a project (`None` takes them out of theirs).
+///
+/// Answers **how many profiles were actually moved** — a profile that is
+/// already in the target project is skipped, so the count is not the number
+/// of ids that were asked for.
 pub async fn assign_profiles(
     svc: &ServicesContainer,
     project_id: Option<String>,
     profile_ids: Vec<String>,
-) -> Result<(), AppError> {
+) -> Result<usize, AppError> {
     let project_id = project_id.as_deref().map(parse_uuid).transpose()?;
     let ids = profile_ids
         .iter()

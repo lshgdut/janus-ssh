@@ -126,10 +126,15 @@ async fn reorder_rejects_an_incomplete_or_repeated_list() {
         svc.reorder(vec![a.id, a.id]).await.unwrap_err(),
         AppError::Validation { .. }
     ));
-    assert!(matches!(
-        svc.reorder(vec![a.id, Uuid::new_v4()]).await.unwrap_err(),
-        AppError::ProjectNotFound { .. }
-    ));
+    // 长度对、但有一个 id 根本不是项目 —— spec §2.1：「必须恰好覆盖当前全部
+    // 项目（多一个、少一个都报 Validation）」。多出来的那个就是「多一个」。
+    let ghost = Uuid::new_v4();
+    let err = svc.reorder(vec![a.id, ghost]).await.unwrap_err();
+    assert!(matches!(err, AppError::Validation { .. }), "got: {err:?}");
+    assert!(
+        err.to_string().contains(&ghost.to_string()),
+        "the message names the unknown id: {err}"
+    );
 }
 
 #[tokio::test]
@@ -139,15 +144,15 @@ async fn assign_moves_a_profile_and_overwrites_the_old_project() {
     let b = svc.create("b".into(), "green".into(), None).await.unwrap();
     let p = add_profile(&profiles, "p").await;
 
-    svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap();
+    assert_eq!(svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap(), 1);
     assert_eq!(profiles.read().await.get(&p.id).await.unwrap().project_id, Some(a.id));
 
     // 再移到 b —— 覆盖，不校验「一个 profile 只能在一个项目」。
-    svc.assign_profiles(Some(b.id), vec![p.id]).await.unwrap();
+    assert_eq!(svc.assign_profiles(Some(b.id), vec![p.id]).await.unwrap(), 1);
     assert_eq!(profiles.read().await.get(&p.id).await.unwrap().project_id, Some(b.id));
 
     // 移出项目
-    svc.assign_profiles(None, vec![p.id]).await.unwrap();
+    assert_eq!(svc.assign_profiles(None, vec![p.id]).await.unwrap(), 1);
     assert_eq!(profiles.read().await.get(&p.id).await.unwrap().project_id, None);
 }
 
@@ -389,17 +394,63 @@ async fn assign_skips_a_profile_that_is_already_where_it_is_asked_to_be() {
     let baseline = writes.load(Ordering::SeqCst);
 
     // 真移动 —— 要写一次盘。
-    svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap();
+    assert_eq!(svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap(), 1);
     assert_eq!(writes.load(Ordering::SeqCst), baseline + 1, "移动该写一次");
     let after_move = profiles.read().await.get(&p.id).await.unwrap();
     assert_eq!(after_move.project_id, Some(a.id));
 
     // 已经在项目里了 —— 再移一次是空操作，不该重写 updated_at，也就不该写盘。
-    svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap();
+    // 计数也必须是 0：调用方报的是「真的移动了几个」，不是「用户点名了几个」。
+    assert_eq!(
+        svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap(),
+        0,
+        "空操作移动了 0 个"
+    );
     assert_eq!(writes.load(Ordering::SeqCst), baseline + 1, "空操作不该写盘");
     let after_noop = profiles.read().await.get(&p.id).await.unwrap();
     assert_eq!(
         after_noop.updated_at, after_move.updated_at,
         "空操作不该改 updated_at"
     );
+}
+
+/// 一批里只有真的移动了的才计数 —— 「点名 3 个，移动 0 个」必须报 0。
+#[tokio::test]
+async fn assign_counts_only_the_profiles_that_moved() {
+    let (_dir, profiles, mut svc) = service().await;
+    let a = svc.create("a".into(), "blue".into(), None).await.unwrap();
+    let already = add_profile(&profiles, "already").await;
+    let moving = add_profile(&profiles, "moving").await;
+    let other = add_profile(&profiles, "other").await;
+    svc.assign_profiles(Some(a.id), vec![already.id]).await.unwrap();
+
+    // already 已经在 a 里 —— 另外两个才是真的动了。
+    let moved = svc
+        .assign_profiles(Some(a.id), vec![already.id, moving.id, other.id])
+        .await
+        .unwrap();
+    assert_eq!(moved, 2);
+    assert_eq!(profiles.read().await.get(&moving.id).await.unwrap().project_id, Some(a.id));
+
+    // 全部都已经在目标位置 —— 0。
+    let moved = svc
+        .assign_profiles(Some(a.id), vec![already.id, moving.id, other.id])
+        .await
+        .unwrap();
+    assert_eq!(moved, 0);
+
+    // 移出项目：三个都要动。
+    let moved = svc
+        .assign_profiles(None, vec![already.id, moving.id, other.id])
+        .await
+        .unwrap();
+    assert_eq!(moved, 3);
+
+    // 一个陌生的项目仍然是 ProjectNotFound。
+    assert!(matches!(
+        svc.assign_profiles(Some(Uuid::new_v4()), vec![moving.id])
+            .await
+            .unwrap_err(),
+        AppError::ProjectNotFound { .. }
+    ));
 }
