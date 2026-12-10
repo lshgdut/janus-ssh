@@ -14,6 +14,12 @@ pub enum AppError {
     #[error("profile name already in use: {name}")]
     DuplicateProfileName { name: String },
 
+    #[error("project not found: {id}")]
+    ProjectNotFound { id: String },
+
+    #[error("project name already in use: {name}")]
+    DuplicateProjectName { name: String },
+
     /// A profile name matched more than one profile — the CLI cannot tell
     /// which one the user meant.
     ///

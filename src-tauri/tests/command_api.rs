@@ -10,6 +10,7 @@ use janus_ssh_lib::error::AppError;
 use janus_ssh_lib::persistence::atomic_json_store::AtomicJsonStore;
 use janus_ssh_lib::persistence::managed_pid_dao::{JsonManagedPIDDAO, ManagedPIDDAO};
 use janus_ssh_lib::persistence::profile_dao::{JsonProfileDAO, ProfileDAO};
+use janus_ssh_lib::persistence::project_dao::{JsonProjectDAO, ProjectDAO};
 use janus_ssh_lib::persistence::settings_dao::SettingsDAO;
 use janus_ssh_lib::services::services_container::ServicesContainer;
 use janus_ssh_lib::settings::AppSettings;
@@ -116,12 +117,14 @@ async fn a_settings_update_that_fails_to_persist_never_reaches_the_shared_cache(
     let dir = tempfile::tempdir().unwrap();
     let store = AtomicJsonStore::new(dir.path()).await.unwrap();
     let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
+    let project_dao: Arc<dyn ProjectDAO> = Arc::new(JsonProjectDAO::new(store.clone()));
     let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
     let settings_dao: Arc<dyn SettingsDAO> = Arc::new(FailingSettingsDAO);
     let svc = ServicesContainer::bootstrap(
         profile_dao,
         settings_dao,
         managed_pid_dao,
+        project_dao,
         Arc::new(SshProcessManager::new()),
     )
     .await
