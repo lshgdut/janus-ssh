@@ -33,14 +33,17 @@ error. `settings.json` fails the same way (`launch_at_login` is missing, and
 `"system"` is not a `Theme` — the variants are `"System"`, `"Light"`,
 `"Dark"`).
 
-The envelope is the one thing that nearly matches: both apps write
-`{ "version": 1, <timestamp>, "profiles": [ … ] }` — the Swift app spells
-the timestamp `updatedAt` (camelCase, like the rest of its keys), this app
-spells it `updated_at`. The envelope's **own** fields still decode on both
-sides: Rust's `updated_at` is `#[serde(default)]`, and serde ignores the
-unknown `updatedAt` — so the timestamp is lost, not the file. What actually
-fails is the nested `Profile` — it requires `ssh_host_alias`, and the Swift
-file has `sshHostAlias` instead.
+The envelope is the one thing that nearly matches in shape: the Swift app
+writes `{ "version": 1, <timestamp>, "profiles": [ … ] }`, this app writes
+the same fields with `"version": 2` — the Swift app spells the timestamp
+`updatedAt` (camelCase, like the rest of its keys), this app spells it
+`updated_at`. The envelope's **own** fields still decode on both sides:
+Rust's `updated_at` is `#[serde(default)]`, and serde ignores the unknown
+`updatedAt` — so the timestamp is lost, not the file. The version number is
+a separate matter: the Swift app refuses a version 2 envelope outright
+(`Schema version 2 is newer than supported`) — the mirror image of #22.
+What actually fails is the nested `Profile` — it requires `ssh_host_alias`,
+and the Swift file has `sshHostAlias` instead.
 
 **Impact.** A user cannot switch between the two apps without converting
 their profiles. The README used to claim the opposite — that the location
@@ -465,12 +468,14 @@ gets a header.
 
 **Workaround.** Move a profile into it (profile editor or the selection
 bar), then edit or delete it from the header. Or use the CLI:
-`janus-ssh project edit <name> --set …` and `janus-ssh project rm <name>`.
+`janus-ssh project edit <name> --set …` and
+`janus-ssh project rm <name> --yes` — `project rm` refuses to delete
+without `--yes`.
 
 ## 24. `pnpm test:run` exits 1 on one unhandled rejection
 
-**What it is.** Every test file passes — 32 files, 151 tests — but the
-run ends with one unhandled rejection from `src/router.test.tsx`:
+**What it is.** Every test file passes, but the run ends with one
+unhandled rejection from `src/router.test.tsx`:
 
 ```
 TypeError: RequestInit: Expected signal ("AbortSignal {}") to be an instance of AbortSignal.
@@ -486,12 +491,12 @@ on a clean tree.
 job runs only `pnpm exec tsc --noEmit` and `pnpm build` — it never runs
 the test suite — so this is not a CI gate.
 
-**Workaround.** Read the summary, not the exit code: `Test Files 32
-passed (32)`, `Tests 151 passed (151)`, `Errors 1 error`. Fixing it means
+**Workaround.** Read the summary, not the exit code: `Test Files N
+passed (N)`, `Tests N passed (N)`, `Errors 1 error`. Fixing it means
 making jsdom's `AbortSignal` the same object undici sees (a vitest
 environment shim), which is a separate change.
 
-## 25. The installed Tailwind is not the pinned one, and CI is red over it
+## 25. The installed Tailwind is not the pinned one
 
 **What it is.** `package.json` and `pnpm-lock.yaml` pin
 `tailwindcss@4.3.5`, but the installed `node_modules/tailwindcss` is
@@ -517,9 +522,11 @@ to continue using Tailwind CSS with PostCSS you'll need to install
 ```
 
 A local `pnpm build` still succeeds, because the installed tree is v3 —
-which is exactly the drift: local and CI build different code. Every
-Tailwind class in the app is affected, not just the new ones, and the
-colour tokens would have to be re-verified under v4.
+which is exactly the drift: local and CI build different code. The CI
+redness is a symptom of that drift, not a second defect: it goes away as
+soon as the tree matches the lockfile. Every Tailwind class in the app is
+affected, not just the new ones, and the colour tokens would have to be
+re-verified under v4.
 
 **Workaround.** Pick one version and make the tree match the lockfile.
 
@@ -527,6 +534,9 @@ colour tokens would have to be re-verified under v4.
   re-lock. The source and `tailwind.config.cjs` are already v3-shaped.
 - *Move to v4*: install `@tailwindcss/postcss`, drop `tailwind.config.cjs`
   in favour of `@import "tailwindcss"` plus `@theme` in CSS, and re-check
-  every colour class.
+  every colour class. The tree also carries two v3-era companions that v4
+  breaks: `tailwindcss-animate@1.0.7` (its peer range is
+  `tailwindcss: ">=3.0.0 || insiders"`) and `tailwind-merge@^2.5.3` (the
+  v3 line — v4 wants tailwind-merge v3).
 
 Do not mix the two, and do not rely on a local build to prove CI is green.
