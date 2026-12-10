@@ -1007,7 +1007,16 @@ impl TunnelService {
     ///
     /// Every profile goes through [`TunnelService::stop`], so a user-requested
     /// stop stays a user-requested stop and auto-reconnect cannot bring it
-    /// back. Only the live ones are stopped; the rest are skipped.
+    /// back. The live ones are stopped; the rest are skipped.
+    ///
+    /// **`Error` is stopped, not skipped.** Its ssh process is gone and
+    /// nothing is coming back, but the tunnel still *says* it failed — and a
+    /// project group whose only live-looking member is in `Error` offers
+    /// "Stop all". Skipping it made that button a silent no-op: the report
+    /// came back with `changed` and `failed` both empty, and the user got no
+    /// feedback at all. [`TunnelService::stop`] handles it: no pid is tracked
+    /// for the profile, so `terminate` is a no-op, and the `Error` /
+    /// `Reconnecting` branch clears the stale state.
     ///
     /// A profile that does not exist is **failed**, exactly as in
     /// [`TunnelService::start_many`] — the two halves of a batch have to
@@ -1030,6 +1039,7 @@ impl TunnelService {
                 Some(TunnelState::Running)
                     | Some(TunnelState::Starting)
                     | Some(TunnelState::Reconnecting)
+                    | Some(TunnelState::Error)
             ) {
                 report.skipped.push(name);
                 continue;

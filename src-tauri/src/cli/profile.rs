@@ -185,8 +185,14 @@ struct Editable {
     name: String,
     ssh_host_alias: String,
     behavior: Behavior,
-    /// The `--project` / `--set project=` value, unresolved: an empty string
-    /// means "no project".
+    /// The `--set project=` value, unresolved: an empty string means "no
+    /// project".
+    ///
+    /// **`None` until an assignment sets it.** It is deliberately *not*
+    /// seeded from the profile: a profile whose `project_id` names no
+    /// project (a hand-edited file, crash residue) must still be editable
+    /// with an unrelated `--set`, and re-resolving its id would turn every
+    /// such edit into `project not found`.
     project: Option<String>,
 }
 
@@ -197,7 +203,7 @@ impl Editable {
             name: profile.name.clone(),
             ssh_host_alias: profile.ssh_host_alias.clone(),
             behavior: profile.behavior.clone(),
-            project: profile.project_id.map(|id| id.to_string()),
+            project: None,
         }
     }
 
@@ -379,6 +385,12 @@ async fn edit(
     }
     // The project is resolved by the caller — it needs the project list, and
     // `write_back` consumes the editable fields.
+    //
+    // **Only an assignment that was actually applied is resolved.** Without
+    // `--set project=` the profile keeps the `project_id` it already has,
+    // whatever it names: the read side treats a dangling id as "ungrouped"
+    // without erroring, and an unrelated edit must not die with
+    // `project not found`.
     let project_assignment = editable.project.clone();
     editable.write_back(&mut profile);
 

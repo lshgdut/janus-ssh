@@ -100,6 +100,31 @@ fn an_assignment_is_checked_against_the_field_it_names() {
     assert!(err.to_string().contains("unknown key"), "got: {err}");
 }
 
+/// `project=` is a **string** field: the raw name (or UUID) is handed to the
+/// caller, which is the only place that knows the project list. It is never
+/// read as a boolean, whatever the value looks like.
+#[test]
+fn the_project_field_takes_the_raw_value() {
+    assert_eq!(
+        parse_assignment("project=foo").unwrap(),
+        Assignment::Project("foo".into())
+    );
+    // A UUID is passed through as it was typed.
+    assert_eq!(
+        parse_assignment("project=3f2504e0-4f89-41d3-9a0c-0305e82c3301").unwrap(),
+        Assignment::Project("3f2504e0-4f89-41d3-9a0c-0305e82c3301".into())
+    );
+    // An empty value is how a profile leaves its project — it parses.
+    assert_eq!(
+        parse_assignment("project=").unwrap(),
+        Assignment::Project(String::new())
+    );
+    // The lower-level parser agrees: a string, never a boolean.
+    let (key, value) = parse_set_assignment("project=foo").unwrap();
+    assert_eq!(key, "project");
+    assert!(matches!(value, SetValue::Str(s) if s == "foo"));
+}
+
 #[test]
 fn a_string_field_takes_the_raw_string_even_when_it_looks_like_a_boolean() {
     // The *field* decides the type, not the spelling of the value: a name

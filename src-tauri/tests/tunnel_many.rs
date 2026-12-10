@@ -6,11 +6,12 @@
 #![cfg(unix)]
 
 use janus_ssh_lib::commands::api;
-use janus_ssh_lib::domain::{Behavior, PortForward};
+use janus_ssh_lib::domain::{Behavior, PortForward, TunnelState};
 use janus_ssh_lib::engine;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 use uuid::Uuid;
 
 static ENV: Mutex<()> = Mutex::new(());
@@ -107,6 +108,71 @@ async fn start_many_reports_changed_skipped_and_failed() {
         stopped.failed[0].error,
         format!("profile not found: {unknown}")
     );
+
+    std::env::remove_var("JANUS_SSH_BIN");
+}
+
+/// 一条处于 `Error` 的隧道，整组停止必须真的停它 —— 报告里是 `changed`，
+/// 不是 `skipped`。
+///
+/// `Error` 的 ssh 进程已经没了，但隧道仍然「看起来是活的」：项目分组看到组里
+/// 有 ACTIVE 成员就会亮出「全部停止」，而 `stop_many` 把它算成 `skipped` ——
+/// 按钮按下去什么都不会发生，`changed` 和 `failed` 都是空的，用户得不到任何
+/// 反馈。
+#[tokio::test]
+async fn stop_many_stops_a_tunnel_that_is_in_error() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+
+    // 一个立刻死掉的假 ssh —— 进程一退出，隧道就写 `Error`。自动重连关掉，
+    // 所以没有重试把它带回 `Reconnecting`。
+    let dying = PathBuf::from("/usr/bin/false");
+    assert!(dying.exists(), "the fake ssh must be there");
+    std::env::set_var("JANUS_SSH_BIN", &dying);
+
+    let svc = engine::bootstrap(dir.path()).await.unwrap();
+
+    let mut behavior = Behavior::default();
+    behavior.auto_reconnect = false;
+    let doomed = api::create_profile(
+        &svc,
+        "doomed".into(),
+        "localhost".into(),
+        vec![forward(18091)],
+        behavior,
+        None,
+    )
+    .await
+    .unwrap();
+
+    svc.tunnel_service.start(doomed.id).await.unwrap();
+
+    // 等引擎把「进程死了」写进状态 —— 盯着状态看，不靠 sleep 猜。
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = svc.tunnel_service.get(&doomed.id).await.map(|t| t.state);
+        if state == Some(TunnelState::Error) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tunnel never reached Error: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let report = svc.tunnel_service.stop_many(&[doomed.id]).await.unwrap();
+    assert_eq!(
+        report.changed,
+        vec!["doomed".to_string()],
+        "an Error tunnel must be stopped, not skipped: {report:?}"
+    );
+    assert!(report.skipped.is_empty(), "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+
+    // 停止把陈旧的状态清掉了。
+    let state = svc.tunnel_service.get(&doomed.id).await.map(|t| t.state);
+    assert_eq!(state, Some(TunnelState::Stopped));
 
     std::env::remove_var("JANUS_SSH_BIN");
 }
