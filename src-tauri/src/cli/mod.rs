@@ -41,7 +41,9 @@ pub struct CliOutcome {
     pub stderr: String,
     /// The error's discriminator — the `AppError` variant name.
     ///
-    /// `None` for successes. A usage error carries `"Validation"`: the CLI
+    /// `None` for successes — and for a partial failure
+    /// ([`CliOutcome::partial_failure`]), which has no single `AppError`
+    /// behind it. A usage error carries `"Validation"`: the CLI
     /// raises usage errors as [`AppError::Validation`], so every "the user
     /// has to change the invocation" error has the **same** kind — a script
     /// branches on the kind, never on the message text.
@@ -101,6 +103,26 @@ impl CliOutcome {
     pub fn failed_with_output(stdout: String, err: &AppError) -> Self {
         let message = message_of(err);
         Self::failed_with(exit_code_for(err), stdout, Some(err.kind()), message)
+    }
+
+    /// A **partial** failure — the operation ran, and part of it did not work.
+    ///
+    /// The payload stays on stdout (it is what the caller asked for, and it
+    /// carries every failure with its own reason); the exit code says the
+    /// operation did not fully succeed. A script that reads the exit code
+    /// must not be told that everything worked.
+    ///
+    /// **There is no error kind.** A partial failure has no single
+    /// [`AppError`] behind it — every failure carries its own reason, and
+    /// they are all in the payload — so `kind` stays `None`.
+    pub fn partial_failure(stdout: String, message: String) -> Self {
+        Self {
+            exit_code: 1,
+            stdout,
+            stderr: format!("error: {message}\n"),
+            kind: None,
+            message: Some(message),
+        }
     }
 
     fn failed(exit_code: i32, kind: Option<String>, message: String) -> Self {

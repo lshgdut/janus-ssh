@@ -38,6 +38,10 @@ export function useEngineEvents(): void {
     listen(STATE_CHANGED_EVENT, () => {
       void qc.invalidateQueries({ queryKey: qk.profiles.all });
       void qc.invalidateQueries({ queryKey: qk.tunnels.all });
+      // The project list is changed by the project commands and by the
+      // profile commands (a profile that joins a project changes the
+      // grouping), so it goes with the profiles.
+      void qc.invalidateQueries({ queryKey: qk.projects.all });
       void qc.invalidateQueries({ queryKey: qk.settings });
     })
       .then((fn) => {

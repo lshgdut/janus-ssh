@@ -523,10 +523,14 @@ to continue using Tailwind CSS with PostCSS you'll need to install
 
 A local `pnpm build` still succeeds, because the installed tree is v3 —
 which is exactly the drift: local and CI build different code. The CI
-redness is a symptom of that drift, not a second defect: it goes away as
-soon as the tree matches the lockfile. Every Tailwind class in the app is
-affected, not just the new ones, and the colour tokens would have to be
-re-verified under v4.
+redness is a symptom of that drift, but **it does not go away when the
+tree matches the lockfile**: the lockfile pins `tailwindcss@4.3.5` and
+`postcss.config.cjs` still names `tailwindcss` as the plugin, so
+installing the pinned tree reproduces the very same PostCSS error
+locally. CI stays red until the lockfile is re-pinned to v3 or the v4
+migration is finished (the workaround below). Every Tailwind class in the
+app is affected, not just the new ones, and the colour tokens would have
+to be re-verified under v4.
 
 **Workaround.** Pick one version and make the tree match the lockfile.
 
@@ -540,3 +544,28 @@ re-verified under v4.
   v3 line — v4 wants tailwind-merge v3).
 
 Do not mix the two, and do not rely on a local build to prove CI is green.
+
+## 26. A profile whose project is gone cannot be edited while an engine runs
+
+**What it is.** `api::update_profile` checks the `project_id` the client
+sends: a profile that names a project that does not exist is refused with
+`project not found`. The check is there so that a typo cannot write a
+dangling `project_id` — but it cannot tell a typo from a binding that
+*was* valid and is not any more: a project deleted by hand from
+`projects.json`, or a profile left over from a crash, leaves a profile
+whose `project_id` names nothing.
+
+With **no engine running** the same edit works: the offline path writes
+through `ProfileService::update`, which does not re-check the project, and
+the dangling binding is left exactly as it is.
+
+**Impact.** `janus-ssh profile edit <profile> --set name=…` fails with
+"project not found: <uuid>" for such a profile — and it fails for *every*
+`--set`, because the profile is sent whole. The profile cannot be edited
+through the CLI at all while the app (or the daemon) is running; the same
+check refuses `profile duplicate` through the engine.
+
+**Workaround.** Run the command with no engine running — close the app, and
+the daemon with it — and the edit goes through. Or clear the binding with
+`--set project=` (an empty value means "no project"): that unbinds the
+profile and the edit lands, with or without an engine.

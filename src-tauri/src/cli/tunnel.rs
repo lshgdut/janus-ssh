@@ -388,26 +388,37 @@ async fn resolve_project(target: &str) -> Result<Project, AppError> {
 ///
 /// A project with no profiles is not an error — the engine answers with an
 /// empty report, and so does this.
+///
+/// **A report with a failure is not a success.** The report goes out on
+/// stdout either way, but the exit code says 1 when at least one tunnel
+/// failed: the single-profile `tunnel start` exits 1 when its tunnel
+/// fails, and a script reading the exit code must not be told that a
+/// group where half the tunnels died worked.
 fn project_report(name: &str, value: Value, verb: &str, json: bool) -> CliOutcome {
     let report: RunReport = match decode(value) {
         Ok(report) => report,
         Err(e) => return CliOutcome::error(&e),
     };
-    if json {
-        return CliOutcome::ok(json_line(
-            &serde_json::to_value(&report).unwrap_or(Value::Null),
-        ));
+    let failed = report.failed.len();
+    let stdout = if json {
+        json_line(&serde_json::to_value(&report).unwrap_or(Value::Null))
+    } else {
+        let mut out = format!(
+            "{verb} {} profile(s) in {name}, skipped {}, failed {}\n",
+            report.changed.len(),
+            report.skipped.len(),
+            report.failed.len()
+        );
+        for failure in &report.failed {
+            out.push_str(&format!("  {}: {}\n", failure.name, failure.error));
+        }
+        out
+    };
+    if failed == 0 {
+        CliOutcome::ok(stdout)
+    } else {
+        CliOutcome::partial_failure(stdout, format!("{failed} profile(s) failed"))
     }
-    let mut out = format!(
-        "{verb} {} profile(s) in {name}, skipped {}, failed {}\n",
-        report.changed.len(),
-        report.skipped.len(),
-        report.failed.len()
-    );
-    for failure in &report.failed {
-        out.push_str(&format!("  {}: {}\n", failure.name, failure.error));
-    }
-    CliOutcome::ok(out)
 }
 
 /// Stopping a project without an engine: nothing is running, so nothing is
@@ -679,6 +690,7 @@ const SWEEP_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::RunFailure;
 
     #[test]
     fn a_tunnel_that_is_up_is_running() {
@@ -767,6 +779,75 @@ mod tests {
         let value = serde_json::to_value(&tunnel).unwrap();
         let decoded = decode_started(&value, "demo").expect("a started tunnel");
         assert_eq!(decoded.state, TunnelState::Running);
+    }
+
+    /// A report with a failure is **not** a success — the exit code says
+    /// so, and the report still goes out on stdout.
+    #[test]
+    fn a_group_report_with_a_failure_is_not_a_success() {
+        let report = RunReport {
+            changed: vec!["good".to_string()],
+            skipped: vec![],
+            failed: vec![RunFailure {
+                name: "doomed".to_string(),
+                error: "the ssh process failed".to_string(),
+            }],
+        };
+        let value = serde_json::to_value(&report).unwrap();
+
+        let outcome = project_report("payments", value, "started", false);
+        assert_eq!(outcome.exit_code, 1);
+        // The report is still the answer: the counts and the reason.
+        assert!(
+            outcome.stdout.contains("started 1 profile(s) in payments"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("doomed: the ssh process failed"),
+            "stdout: {}",
+            outcome.stdout
+        );
+    }
+
+    /// The JSON answer keeps the report — only the exit code changes.
+    #[test]
+    fn a_failed_json_group_report_is_not_a_success() {
+        let report = RunReport {
+            changed: vec![],
+            skipped: vec![],
+            failed: vec![RunFailure {
+                name: "doomed".to_string(),
+                error: "boom".to_string(),
+            }],
+        };
+        let value = serde_json::to_value(&report).unwrap();
+
+        let outcome = project_report("payments", value, "started", true);
+        assert_eq!(outcome.exit_code, 1);
+        let parsed: Value = serde_json::from_str(outcome.stdout.trim()).unwrap();
+        assert_eq!(parsed["failed"][0]["name"], "doomed");
+    }
+
+    /// A report with only `changed` and `skipped` is a success — nothing
+    /// failed.
+    #[test]
+    fn a_group_report_without_a_failure_is_a_success() {
+        let report = RunReport {
+            changed: vec!["good".to_string()],
+            skipped: vec!["busy".to_string()],
+            failed: vec![],
+        };
+        let value = serde_json::to_value(&report).unwrap();
+
+        let outcome = project_report("payments", value, "stopped", false);
+        assert_eq!(outcome.exit_code, 0);
+        assert!(
+            outcome.stdout.contains("stopped 1 profile(s) in payments"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(outcome.stderr.is_empty(), "stderr: {}", outcome.stderr);
     }
 
     fn tunnel_in(state: TunnelState) -> Tunnel {

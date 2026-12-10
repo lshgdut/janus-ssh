@@ -11,6 +11,9 @@ describe("qk (query keys factory)", () => {
   it("tunnels.all", () => {
     expect(qk.tunnels.all).toEqual(["tunnels"]);
   });
+  it("projects.all", () => {
+    expect(qk.projects.all).toEqual(["projects"]);
+  });
   it("hosts.all + resolved + test", () => {
     expect(qk.hosts.all).toEqual(["hosts"]);
     expect(qk.hosts.resolved("home")).toEqual(["hosts", "resolved", "home"]);
