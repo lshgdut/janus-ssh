@@ -31,6 +31,7 @@ use janus_ssh_lib::error::AppError;
 use janus_ssh_lib::persistence::atomic_json_store::AtomicJsonStore;
 use janus_ssh_lib::persistence::managed_pid_dao::{JsonManagedPIDDAO, ManagedPIDDAO};
 use janus_ssh_lib::persistence::profile_dao::{JsonProfileDAO, ProfileDAO};
+use janus_ssh_lib::persistence::project_dao::{JsonProjectDAO, ProjectDAO};
 use janus_ssh_lib::persistence::settings_dao::{JsonSettingsDAO, SettingsDAO};
 use janus_ssh_lib::posix::process_is_alive;
 use janus_ssh_lib::services::services_container::ServicesContainer;
@@ -923,11 +924,13 @@ async fn a_tunnel_that_cannot_be_stopped_is_left_in_error_and_says_which_one() {
     let store = AtomicJsonStore::new(dir.path()).await.unwrap();
     let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
     let settings_dao: Arc<dyn SettingsDAO> = Arc::new(JsonSettingsDAO::new(store.clone()));
-    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
+    let project_dao: Arc<dyn ProjectDAO> = Arc::new(JsonProjectDAO::new(store.clone()));
+    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store.clone()));
     let engine = ServicesContainer::bootstrap(
         profile_dao,
         settings_dao,
         managed_pid_dao,
+        project_dao,
         Arc::new(SilentSshManager),
     )
     .await
@@ -983,11 +986,13 @@ async fn stop_all_names_every_tunnel_that_refused_to_stop() {
     let store = AtomicJsonStore::new(dir.path()).await.unwrap();
     let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
     let settings_dao: Arc<dyn SettingsDAO> = Arc::new(JsonSettingsDAO::new(store.clone()));
-    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
+    let project_dao: Arc<dyn ProjectDAO> = Arc::new(JsonProjectDAO::new(store.clone()));
+    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store.clone()));
     let engine = ServicesContainer::bootstrap(
         profile_dao,
         settings_dao,
         managed_pid_dao,
+        project_dao,
         Arc::new(SilentSshManager),
     )
     .await
@@ -1541,11 +1546,13 @@ async fn the_engine_shuts_down_even_when_a_tunnel_refuses_to_stop() {
     let store = AtomicJsonStore::new(dir.path()).await.unwrap();
     let profile_dao: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
     let settings_dao: Arc<dyn SettingsDAO> = Arc::new(JsonSettingsDAO::new(store.clone()));
-    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store));
+    let project_dao: Arc<dyn ProjectDAO> = Arc::new(JsonProjectDAO::new(store.clone()));
+    let managed_pid_dao: Arc<dyn ManagedPIDDAO> = Arc::new(JsonManagedPIDDAO::new(store.clone()));
     let engine = ServicesContainer::bootstrap(
         profile_dao,
         settings_dao,
         managed_pid_dao,
+        project_dao,
         Arc::new(SilentSshManager),
     )
     .await
