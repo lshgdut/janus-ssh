@@ -102,4 +102,35 @@ describe("ProfileEditor", () => {
       expect.objectContaining({ projectId: null })
     );
   });
+
+  it("refuses to save a name that matches no project", async () => {
+    mockProjects([project]);
+    const onSubmit = renderEditor(profile);
+    // A typo — "Paymets" names no project.
+    await userEvent.clear(projectField());
+    await userEvent.type(projectField(), "Paymets");
+
+    // The save is refused: submitting `null` would silently take the
+    // profile out of its project.
+    expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+    expect(screen.getByText(/no project named/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("saves again once the name names a project", async () => {
+    mockProjects([project]);
+    const onSubmit = renderEditor(profile);
+    await userEvent.clear(projectField());
+    await userEvent.type(projectField(), "Paymets");
+    expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+
+    // The name is corrected: the save works again.
+    await userEvent.clear(projectField());
+    await userEvent.type(projectField(), project.name);
+    await userEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: project.id })
+    );
+  });
 });

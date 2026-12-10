@@ -78,6 +78,22 @@ const project = {
   updated_at: "2026-01-01T00:00:00Z",
 };
 
+/** A second project, to move a profile into. */
+const otherProject = {
+  ...project,
+  id: "33333333-3333-3333-3333-333333333333",
+  name: "infra",
+  order: 1,
+};
+
+/** Three projects: two with profiles, one empty in between. */
+const alpha = { ...project, id: "44444444-4444-4444-4444-444444444444", name: "alpha", order: 0 };
+const beta = { ...project, id: "55555555-5555-5555-5555-555555555555", name: "beta", order: 1 };
+const gamma = { ...project, id: "66666666-6666-6666-6666-666666666666", name: "gamma", order: 2 };
+
+const profileA = "77777777-7777-7777-7777-777777777777";
+const profileB = "88888888-8888-8888-8888-888888888888";
+
 type Profiles = ReturnType<typeof useProfiles>["data"];
 
 /** Every mutation the view reads, with a `mutate` spy each. */
@@ -92,6 +108,7 @@ const mutations = {
   stopProject: vi.fn(),
   assign: vi.fn(),
   removeProject: vi.fn(),
+  reorder: vi.fn(),
 };
 
 /** Put the list, the engine's tunnel states and the projects in a known
@@ -115,7 +132,7 @@ function mockState(
   vi.mocked(useCreateProject).mockReturnValue({ mutate: vi.fn(), isPending: false } as unknown as ReturnType<typeof useCreateProject>);
   vi.mocked(useUpdateProject).mockReturnValue({ mutate: vi.fn(), isPending: false } as unknown as ReturnType<typeof useUpdateProject>);
   vi.mocked(useDeleteProject).mockReturnValue({ mutate: mutations.removeProject } as unknown as ReturnType<typeof useDeleteProject>);
-  vi.mocked(useReorderProjects).mockReturnValue({ mutate: vi.fn() } as unknown as ReturnType<typeof useReorderProjects>);
+  vi.mocked(useReorderProjects).mockReturnValue({ mutate: mutations.reorder } as unknown as ReturnType<typeof useReorderProjects>);
   vi.mocked(useAssignProfiles).mockReturnValue({ mutate: mutations.assign } as unknown as ReturnType<typeof useAssignProfiles>);
   vi.mocked(useStartProject).mockReturnValue({ mutate: mutations.startProject } as unknown as ReturnType<typeof useStartProject>);
   vi.mocked(useStopProject).mockReturnValue({ mutate: mutations.stopProject } as unknown as ReturnType<typeof useStopProject>);
@@ -330,5 +347,107 @@ describe("ProfileListView", () => {
       }),
       expect.objectContaining({ onSuccess: expect.any(Function) })
     );
+  });
+
+  it("sends the new project when the profile is moved to another one", async () => {
+    mockState(
+      [{ ...profile, project_id: project.id }],
+      [],
+      [project, otherProject],
+    );
+    render(wrap(<ProfileListView />));
+    const row = await screen.findByTestId(`profile-row-${profile.id}`);
+    await userEvent.click(
+      within(row).getByRole("button", { name: /^edit$/i })
+    );
+
+    // The project field is a free-text combobox: the new project's **name**
+    // goes in, and the editor resolves it back to the id.
+    const projectField = await screen.findByLabelText(/^project$/i);
+    await userEvent.clear(projectField);
+    await userEvent.type(projectField, otherProject.name);
+    await userEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    // The *new* id, not the one the profile came in with.
+    expect(mutations.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: profile.id,
+        project_id: otherProject.id,
+      }),
+      expect.objectContaining({ onSuccess: expect.any(Function) })
+    );
+  });
+
+  it("moves a project against the order the user sees", async () => {
+    // An empty project sits between the two visible ones. It has no group
+    // and cannot be a neighbour of anything on screen, so it must not
+    // shift the index a move is computed from.
+    mockState(
+      [
+        { ...profile, id: profileA, name: "alpha", project_id: alpha.id },
+        { ...profile, id: profileB, name: "beta", project_id: gamma.id },
+      ],
+      [],
+      [alpha, beta, gamma],
+    );
+    render(wrap(<ProfileListView />));
+    const headers = await screen.findAllByTestId("project-group-header");
+    // The empty project has no group: only the two populated ones show.
+    expect(headers).toHaveLength(2);
+
+    // The first visible project has nothing above it.
+    expect(
+      within(headers[0]).queryByRole("button", { name: /move up/i }),
+    ).not.toBeInTheDocument();
+
+    await userEvent.click(
+      within(headers[1]).getByRole("button", { name: /move up/i }),
+    );
+
+    const payload = mutations.reorder.mock.calls[0][0] as string[];
+    // The engine's `reorder` names **every** project exactly once.
+    expect(payload).toHaveLength(3);
+    expect([...payload].sort()).toEqual(
+      [alpha.id, beta.id, gamma.id].sort(),
+    );
+    // And the moved project ends up above the one it was swapped with —
+    // the visible neighbour, not the empty project in between.
+    expect(payload.indexOf(gamma.id)).toBeLessThan(payload.indexOf(alpha.id));
+  });
+
+  it("does not move a profile that no longer exists", async () => {
+    mockState(
+      [
+        { ...profile, id: profileA, name: "alpha", project_id: project.id },
+        { ...profile, id: profileB, name: "beta", project_id: project.id },
+      ],
+      [],
+      [project],
+    );
+    const { rerender } = render(wrap(<ProfileListView />));
+    await userEvent.click(
+      await screen.findByRole("checkbox", { name: "alpha" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("checkbox", { name: "beta" }),
+    );
+
+    // "alpha" is deleted while it is selected.
+    vi.mocked(useProfiles).mockReturnValue({
+      data: [{ ...profile, id: profileB, name: "beta", project_id: project.id }],
+      isLoading: false,
+      isError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useProfiles>);
+    rerender(wrap(<ProfileListView />));
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: /remove from project/i }),
+    );
+    // The engine would answer `ProfileNotFound` for the deleted one.
+    expect(mutations.assign).toHaveBeenCalledWith({
+      projectId: null,
+      profileIds: [profileB],
+    });
   });
 });

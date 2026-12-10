@@ -57,8 +57,9 @@ interface Props {
   onEditProfile: (profile: Profile) => void;
   onDuplicateProfile: (id: string) => void;
   onDeleteProfile: (id: string) => void;
-  onStartAll: () => void;
-  onStopAll: () => void;
+  /** Absent for the ungrouped group — there is no project to run. */
+  onStartAll?: () => void;
+  onStopAll?: () => void;
   /** Absent for the ungrouped group — there is no project to edit. */
   onEditProject?: () => void;
   onMoveUp?: () => void;
@@ -144,28 +145,37 @@ export function ProjectGroup({
           {t("projects.running", { running, total })}
         </span>
 
-        <HoverTip content={t("projects.startAll")}>
-          <Button
-            variant="quiet"
-            size="icon-compact"
-            onClick={onStartAll}
-            aria-label={t("projects.startAll")}
-            disabled={!anyDown}
-          >
-            <Play size={16} strokeWidth={1.75} />
-          </Button>
-        </HoverTip>
-        <HoverTip content={t("projects.stopAll")}>
-          <Button
-            variant="quiet"
-            size="icon-compact"
-            onClick={onStopAll}
-            aria-label={t("projects.stopAll")}
-            disabled={!anyActive}
-          >
-            <Square size={16} strokeWidth={1.75} />
-          </Button>
-        </HoverTip>
+        {/*
+          * "Start all" / "Stop all" run the **project's** tunnels. The
+          * ungrouped group has no project, so there is nothing to run —
+          * the buttons would do nothing at all.
+          */}
+        {group.project && onStartAll && (
+          <HoverTip content={t("projects.startAll")}>
+            <Button
+              variant="quiet"
+              size="icon-compact"
+              onClick={onStartAll}
+              aria-label={t("projects.startAll")}
+              disabled={!anyDown}
+            >
+              <Play size={16} strokeWidth={1.75} />
+            </Button>
+          </HoverTip>
+        )}
+        {group.project && onStopAll && (
+          <HoverTip content={t("projects.stopAll")}>
+            <Button
+              variant="quiet"
+              size="icon-compact"
+              onClick={onStopAll}
+              aria-label={t("projects.stopAll")}
+              disabled={!anyActive}
+            >
+              <Square size={16} strokeWidth={1.75} />
+            </Button>
+          </HoverTip>
+        )}
 
         {onEditProject && (
           <HoverTip content={t("projects.editAction")}>

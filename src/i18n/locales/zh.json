@@ -114,7 +114,8 @@
     "removeFromProject": "移出项目",
     "clearSelection": "取消选择",
     "project": "项目",
-    "projectPlaceholder": "无项目"
+    "projectPlaceholder": "无项目",
+    "unknownProject": "没有叫「{{name}}」的项目"
   },
   "hosts": {
     "title": "SSH 主机",

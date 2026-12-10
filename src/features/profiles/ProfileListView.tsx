@@ -125,6 +125,29 @@ export function ProfileListView() {
     [profiles, projects],
   );
 
+  // The engine's order — every project, including the ones without
+  // profiles. This is the list `reorder` rewrites.
+  const ordered = useMemo(
+    () => [...(projects ?? [])].sort((a, b) => a.order - b.order),
+    [projects],
+  );
+
+  // The projects the user can see, in the engine's order — the order the
+  // groups are drawn in.
+  //
+  // A project without profiles has no group: it is not on screen, so it
+  // is not a neighbour of anything the user sees, and swapping with it
+  // would change nothing they can see. The ungrouped group is not a
+  // project at all and never takes part.
+  const visibleProjects = useMemo(() => {
+    const populated = new Set(
+      (profiles ?? [])
+        .map((p) => p.project_id)
+        .filter((id): id is string => id !== null),
+    );
+    return ordered.filter((p) => populated.has(p.id));
+  }, [ordered, profiles]);
+
   const openEditor = (profile?: Profile) => {
     setEditing(profile);
     setEditorOpen(true);
@@ -204,14 +227,19 @@ export function ProfileListView() {
     }
   };
 
-  /** Swap a project with its neighbour — the whole ordered id list goes back. */
-  const moveProject = (id: string, delta: -1 | 1) => {
-    const ordered = [...(projects ?? [])].sort((a, b) => a.order - b.order);
-    const index = ordered.findIndex((p) => p.id === id);
-    const target = index + delta;
-    if (index < 0 || target < 0 || target >= ordered.length) return;
+  /**
+   * Swap a project with another one — the whole ordered id list goes back.
+   *
+   * The engine's `reorder` rewrites the order of **every** project, so the
+   * payload names each of them exactly once: the two that swap change
+   * places, the rest keep theirs.
+   */
+  const moveProject = (id: string, otherId: string) => {
     const next = [...ordered];
-    [next[index], next[target]] = [next[target], next[index]];
+    const from = next.findIndex((p) => p.id === id);
+    const to = next.findIndex((p) => p.id === otherId);
+    if (from < 0 || to < 0 || from === to) return;
+    [next[from], next[to]] = [next[to], next[from]];
     reorderProjects.mutate(next.map((p) => p.id));
   };
 
@@ -227,7 +255,11 @@ export function ProfileListView() {
     onDelete: (id: string) => deleteProfile.mutate(id),
   });
 
-  const selectedIds = [...selected];
+  // The selected profiles that still exist. A profile can be deleted
+  // while it is selected — the engine would answer `ProfileNotFound`.
+  const selectedIds = [...selected].filter((id) =>
+    (profiles ?? []).some((p) => p.id === id),
+  );
 
   return (
     <div className="p-6">
@@ -320,36 +352,52 @@ export function ProfileListView() {
               ))}
             </div>
           ) : (
-            groups.map((group, index) => (
-              <ProjectGroup
-                key={group.key}
-                group={group}
-                stateOf={stateOf}
-                collapsed={collapsed.has(group.key)}
-                onToggleCollapsed={() => toggleCollapsed(group.key)}
-                selected={selected}
-                onSelect={toggleSelected}
-                onStart={(id) => startTunnel.mutate(id)}
-                onStop={(id) => stopTunnel.mutate(id)}
-                onEditProfile={(p) => openEditor(p)}
-                onDuplicateProfile={(id) => duplicateProfile.mutate(id)}
-                onDeleteProfile={(id) => deleteProfile.mutate(id)}
-                onStartAll={() => group.project && startProject.mutate(group.project.id)}
-                onStopAll={() => group.project && stopProject.mutate(group.project.id)}
-                onEditProject={group.project ? () => openProjectEditor(group.project!) : undefined}
-                onMoveUp={
-                  group.project && index > 0 ? () => moveProject(group.project!.id, -1) : undefined
-                }
-                onMoveDown={
-                  group.project && index < groups.length - 1
-                    ? () => moveProject(group.project!.id, 1)
-                    : undefined
-                }
-                onDeleteProject={
-                  group.project ? () => deleteProject.mutate(group.project!.id) : undefined
-                }
-              />
-            ))
+            groups.map((group) => {
+              // The position of this group in the list the user sees.
+              // The ungrouped group is last and is not a project, so it
+              // never takes part in a move.
+              const index = group.project
+                ? visibleProjects.findIndex((p) => p.id === group.project!.id)
+                : -1;
+              return (
+                <ProjectGroup
+                  key={group.key}
+                  group={group}
+                  stateOf={stateOf}
+                  collapsed={collapsed.has(group.key)}
+                  onToggleCollapsed={() => toggleCollapsed(group.key)}
+                  selected={selected}
+                  onSelect={toggleSelected}
+                  onStart={(id) => startTunnel.mutate(id)}
+                  onStop={(id) => stopTunnel.mutate(id)}
+                  onEditProfile={(p) => openEditor(p)}
+                  onDuplicateProfile={(id) => duplicateProfile.mutate(id)}
+                  onDeleteProfile={(id) => deleteProfile.mutate(id)}
+                  onStartAll={
+                    group.project ? () => startProject.mutate(group.project!.id) : undefined
+                  }
+                  onStopAll={
+                    group.project ? () => stopProject.mutate(group.project!.id) : undefined
+                  }
+                  onEditProject={
+                    group.project ? () => openProjectEditor(group.project!) : undefined
+                  }
+                  onMoveUp={
+                    group.project && index > 0
+                      ? () => moveProject(group.project!.id, visibleProjects[index - 1].id)
+                      : undefined
+                  }
+                  onMoveDown={
+                    group.project && index >= 0 && index < visibleProjects.length - 1
+                      ? () => moveProject(group.project!.id, visibleProjects[index + 1].id)
+                      : undefined
+                  }
+                  onDeleteProject={
+                    group.project ? () => deleteProject.mutate(group.project!.id) : undefined
+                  }
+                />
+              );
+            })
           )}
         </div>
       )}
