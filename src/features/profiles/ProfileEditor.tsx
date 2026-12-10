@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSshHosts } from "@/lib/query/ssh-config";
+import { useProjects } from "@/lib/query/projects";
 import { Combobox } from "@/components/Combobox";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -26,6 +27,8 @@ export interface ProfileFormValues {
   sshHostAlias: string;
   forwards: PortForward[];
   behavior: Behavior;
+  /** The project the profile belongs to — `null` means "ungrouped". */
+  projectId: string | null;
 }
 
 interface Props {
@@ -154,6 +157,8 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
   // The hosts in ~/.ssh/config — suggestions for the alias field. The
   // field stays free text: an alias that is not in the config is legal.
   const { data: hosts } = useSshHosts();
+  // The projects the profile can go into.
+  const { data: projects } = useProjects();
 
   const [name, setName] = useState(profile?.name ?? "");
   const [sshHostAlias, setSshHostAlias] = useState(profile?.ssh_host_alias ?? "");
@@ -163,6 +168,27 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
   const [behavior, setBehavior] = useState<Behavior>(
     profile?.behavior ?? DEFAULT_BEHAVIOR
   );
+
+  // The Combobox works on project **names**: names are unique, so the name
+  // is enough to find the id back on submit.
+  const projectNames = (projects ?? []).map((p) => p.name);
+  const [projectName, setProjectName] = useState(
+    projects?.find((p) => p.id === profile?.project_id)?.name ?? ""
+  );
+
+  // `useProjects()` resolves after the first render, so the project's name
+  // is not known yet when the form mounts — fill it in once it arrives.
+  //
+  // A ref, not a `projectName !== ""` guard: an empty field is also what
+  // the user types to take the profile **out** of its project, and that
+  // must stick.
+  const filledProjectName = useRef(false);
+  useEffect(() => {
+    if (filledProjectName.current || !projects) return;
+    filledProjectName.current = true;
+    const found = projects.find((p) => p.id === profile?.project_id);
+    if (found) setProjectName(found.name);
+  }, [projects, profile?.project_id]);
 
   const setForward = (index: number, patch: Partial<PortForward>) =>
     setForwards((current) =>
@@ -176,6 +202,7 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
       sshHostAlias: sshHostAlias.trim(),
       forwards,
       behavior,
+      projectId: projects?.find((p) => p.name === projectName.trim())?.id ?? null,
     });
   };
 
@@ -214,6 +241,17 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
             options={(hosts ?? []).map((h) => h.alias)}
             placeholder={t("profiles.hostPlaceholder")}
             emptyLabel={t("profiles.noHosts")}
+          />
+        </Field>
+
+        <Field id="profile-project" label={t("projects.project")}>
+          <Combobox
+            id="profile-project"
+            value={projectName}
+            onChange={setProjectName}
+            options={projectNames}
+            placeholder={t("projects.projectPlaceholder")}
+            emptyLabel={t("projects.none")}
           />
         </Field>
 
