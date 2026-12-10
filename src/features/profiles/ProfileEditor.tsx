@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSshHosts } from "@/lib/query/ssh-config";
@@ -175,20 +175,43 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
   const [projectName, setProjectName] = useState(
     projects?.find((p) => p.id === profile?.project_id)?.name ?? ""
   );
+  // Whether the user has edited the field. The project list may arrive
+  // after the form mounts, and the fill-in must not overwrite what the
+  // user typed.
+  const [projectEdited, setProjectEdited] = useState(false);
+
+  // The project the field names, and the id the engine stores.
+  const trimmedProjectName = projectName.trim();
+  const matched = (projects ?? []).find((p) => p.name === trimmedProjectName);
+  // The project list has not arrived yet: the name in the field cannot be
+  // resolved at all.
+  const projectsPending = projects === undefined;
+  // A name that matches no project is a typo — and a typo must never
+  // silently unbind the profile, so it blocks the save instead.
+  const unknownProject = trimmedProjectName !== "" && !matched;
+  // The id the engine stores:
+  //
+  // - a name that matches a project → that project;
+  // - an empty field → no project — that is how a profile leaves one;
+  // - the list is still loading → the name cannot be resolved, so the
+  //   profile keeps the project it had. A slow query must not take a
+  //   profile out of its project.
+  const projectId =
+    matched?.id ?? (projectsPending ? (profile?.project_id ?? null) : null);
 
   // `useProjects()` resolves after the first render, so the project's name
   // is not known yet when the form mounts — fill it in once it arrives.
   //
-  // A ref, not a `projectName !== ""` guard: an empty field is also what
-  // the user types to take the profile **out** of its project, and that
-  // must stick.
-  const filledProjectName = useRef(false);
+  // Only while the field is untouched: an empty field is also what the
+  // user types to take the profile **out** of its project, and that must
+  // stick.
   useEffect(() => {
-    if (filledProjectName.current || !projects) return;
-    filledProjectName.current = true;
+    if (projectEdited || !projects) return;
     const found = projects.find((p) => p.id === profile?.project_id);
-    if (found) setProjectName(found.name);
-  }, [projects, profile?.project_id]);
+    // A project that is gone leaves the field empty: the profile has no
+    // project any more, and the engine unbinds it on save.
+    setProjectName(found?.name ?? "");
+  }, [projects, profile?.project_id, projectEdited]);
 
   const setForward = (index: number, patch: Partial<PortForward>) =>
     setForwards((current) =>
@@ -197,16 +220,22 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
+    // A name that matches no project would unbind the profile — it is
+    // refused by `canSubmit` already; this is the belt to that braces.
+    if (unknownProject) return;
     onSubmit({
       name: name.trim(),
       sshHostAlias: sshHostAlias.trim(),
       forwards,
       behavior,
-      projectId: projects?.find((p) => p.name === projectName.trim())?.id ?? null,
+      projectId,
     });
   };
 
-  const canSubmit = name.trim() !== "" && sshHostAlias.trim() !== "";
+  const canSubmit =
+    name.trim() !== "" &&
+    sshHostAlias.trim() !== "" &&
+    !unknownProject;
 
   return (
     <form
@@ -248,11 +277,19 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
           <Combobox
             id="profile-project"
             value={projectName}
-            onChange={setProjectName}
+            onChange={(value) => {
+              setProjectEdited(true);
+              setProjectName(value);
+            }}
             options={projectNames}
             placeholder={t("projects.projectPlaceholder")}
             emptyLabel={t("projects.none")}
           />
+          {unknownProject && (
+            <p role="alert" className="text-caption text-danger-text">
+              {t("projects.unknownProject", { name: trimmedProjectName })}
+            </p>
+          )}
         </Field>
 
         <div className="space-y-2">

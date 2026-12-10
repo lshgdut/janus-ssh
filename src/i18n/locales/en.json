@@ -114,7 +114,8 @@
     "removeFromProject": "Remove from project",
     "clearSelection": "Clear",
     "project": "Project",
-    "projectPlaceholder": "no project"
+    "projectPlaceholder": "no project",
+    "unknownProject": "No project named \"{{name}}\""
   },
   "hosts": {
     "title": "SSH Hosts",

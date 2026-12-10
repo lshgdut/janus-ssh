@@ -71,6 +71,7 @@ describe("createProfile", () => {
       sshHostAlias: "home",
       forwards: [],
       behavior: { enabled: true, auto_reconnect: true, auto_start: false },
+      projectId: null,
     });
     expect(result.name).toBe("dev");
     expect(invokeMock).toHaveBeenCalledWith("create_profile", {
@@ -78,6 +79,7 @@ describe("createProfile", () => {
       sshHostAlias: "home",
       forwards: [],
       behavior: { enabled: true, auto_reconnect: true, auto_start: false },
+      projectId: null,
     });
   });
 });

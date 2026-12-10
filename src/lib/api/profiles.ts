@@ -27,8 +27,8 @@ export type CreateProfileInput = {
   sshHostAlias: string;
   forwards: PortForward[];
   behavior: Behavior;
-  /** The project the new profile goes into — omitted or null means "ungrouped". */
-  projectId?: string | null;
+  /** The project the new profile goes into — `null` means "ungrouped". */
+  projectId: string | null;
 };
 
 export async function createProfile(input: CreateProfileInput): Promise<Profile> {

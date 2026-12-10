@@ -97,6 +97,15 @@ describe("ProjectGroup", () => {
     expect(props.onStopAll).toHaveBeenCalled();
   });
 
+  it("hides start all and stop all for the ungrouped group", () => {
+    // The ungrouped group is not a project — there is nothing to run.
+    renderGroup({
+      group: { key: "ungrouped", project: null, profiles: [profile] },
+    });
+    expect(screen.queryByRole("button", { name: /start all/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /stop all/i })).not.toBeInTheDocument();
+  });
+
   it("wires the project actions", async () => {
     const props = renderGroup();
     await userEvent.click(header().getByRole("button", { name: /^edit$/i }));
