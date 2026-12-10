@@ -31,7 +31,7 @@ beforeEach(() => {
 });
 
 describe("useEngineEvents", () => {
-  it("invalidates profile, tunnel and settings queries on a state change", async () => {
+  it("invalidates profile, tunnel, project and settings queries on a state change", async () => {
     listenMock.mockResolvedValue(() => {});
     const qc = new QueryClient();
     const invalidate = vi.spyOn(qc, "invalidateQueries");
@@ -48,6 +48,9 @@ describe("useEngineEvents", () => {
     const keys = invalidate.mock.calls.map((c) => c[0]);
     expect(keys).toContainEqual({ queryKey: ["profiles"] });
     expect(keys).toContainEqual({ queryKey: ["tunnels"] });
+    // The project list has to come too: a `project add` in a terminal
+    // leaves the open window's grouping stale without it.
+    expect(keys).toContainEqual({ queryKey: ["projects"] });
     expect(keys).toContainEqual({ queryKey: ["settings"] });
   });
 

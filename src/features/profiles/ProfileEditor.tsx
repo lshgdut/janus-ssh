@@ -182,7 +182,19 @@ function ProfileForm({ profile, onSubmit, onCancel, busy }: FormProps) {
 
   // The project the field names, and the id the engine stores.
   const trimmedProjectName = projectName.trim();
-  const matched = (projects ?? []).find((p) => p.name === trimmedProjectName);
+  // The Combobox filters its options case-insensitively, so the name in the
+  // field is matched the same way: "Payments" names the project
+  // "payments". An exact comparison would refuse a save for a name the
+  // dropdown had just offered.
+  //
+  // An empty field is not a name — it means "no project", so it never
+  // matches anything.
+  const matched =
+    trimmedProjectName === ""
+      ? undefined
+      : (projects ?? []).find(
+          (p) => p.name.toLowerCase() === trimmedProjectName.toLowerCase(),
+        );
   // The project list has not arrived yet: the name in the field cannot be
   // resolved at all.
   const projectsPending = projects === undefined;

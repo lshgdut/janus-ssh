@@ -244,8 +244,9 @@ fn a_group_start_reports_every_failure_with_its_reason() {
     assert_eq!(doomed.exit_code, 0, "stderr: {}", doomed.stderr);
 
     let start = run_argv(&["tunnel", "start", "--project", "payments", "--json"]);
-    // 报告本身是成功的 —— 引擎把失败记在 `failed` 里。
-    assert_eq!(start.exit_code, 0, "stderr: {}", start.stderr);
+    // 报告本身还是那样 —— 引擎把失败记在 `failed` 里 —— 但退出码说
+    // 「有一部分没成」。
+    assert_eq!(start.exit_code, 1, "stderr: {}", start.stderr);
     let report = report_of(&start);
     assert_eq!(report["changed"], serde_json::json!([]));
     assert_eq!(report["failed"][0]["name"], "doomed");
@@ -257,7 +258,7 @@ fn a_group_start_reports_every_failure_with_its_reason() {
 
     // 文字摘要把失败和原因都打出来。
     let text = run_argv(&["tunnel", "start", "--project", "payments"]);
-    assert_eq!(text.exit_code, 0, "stderr: {}", text.stderr);
+    assert_eq!(text.exit_code, 1, "stderr: {}", text.stderr);
     assert!(
         text.stdout.contains("failed 1"),
         "stdout: {}",
@@ -268,6 +269,67 @@ fn a_group_start_reports_every_failure_with_its_reason() {
         "the failure is named with its reason: {}",
         text.stdout
     );
+
+    std::env::remove_var("JANUS_SSH_BIN");
+    std::env::remove_var("JANUS_DATA_DIR");
+    engine.stop();
+}
+
+/// A group start that **partly** failed is not a success either.
+///
+/// The single-profile `tunnel start` exits 1 when its tunnel fails, so the
+/// group form must not be more forgiving: a script that reads the exit code
+/// has to be able to tell "everything came up" from "half of it came up".
+#[test]
+fn a_group_start_that_partly_failed_is_not_a_success() {
+    let _guard = env_guard();
+    let engine = Engine::start();
+    std::env::set_var("JANUS_DATA_DIR", engine.data_dir.path());
+
+    // 一个不存在的 ssh 可执行文件 —— 进程根本起不来。
+    std::env::set_var("JANUS_SSH_BIN", "/nonexistent/janus-fake-ssh");
+
+    let project = run_argv(&["project", "add", "--name", "payments", "--color", "blue"]);
+    assert_eq!(project.exit_code, 0, "stderr: {}", project.stderr);
+    let doomed = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "doomed",
+        "--host",
+        "localhost",
+        "--project",
+        "payments",
+    ]);
+    assert_eq!(doomed.exit_code, 0, "stderr: {}", doomed.stderr);
+    // 一个被停用的 profile —— 整组启动会跳过它。
+    let off = run_argv(&[
+        "profile",
+        "add",
+        "--name",
+        "off",
+        "--host",
+        "localhost",
+        "--project",
+        "payments",
+    ]);
+    assert_eq!(off.exit_code, 0, "stderr: {}", off.stderr);
+    let disable = run_argv(&[
+        "profile",
+        "edit",
+        "off",
+        "--set",
+        "behavior.enabled=false",
+    ]);
+    assert_eq!(disable.exit_code, 0, "stderr: {}", disable.stderr);
+
+    let start = run_argv(&["tunnel", "start", "--project", "payments", "--json"]);
+    // 报告里有跳过，也有失败 —— 退出码说「没有全成」。
+    assert_eq!(start.exit_code, 1, "stderr: {}", start.stderr);
+    let report = report_of(&start);
+    assert_eq!(report["changed"], serde_json::json!([]));
+    assert_eq!(report["skipped"], serde_json::json!(["off"]));
+    assert_eq!(report["failed"][0]["name"], "doomed");
 
     std::env::remove_var("JANUS_SSH_BIN");
     std::env::remove_var("JANUS_DATA_DIR");

@@ -133,4 +133,19 @@ describe("ProfileEditor", () => {
       expect.objectContaining({ projectId: project.id })
     );
   });
+
+  it("accepts a project name that differs only in case", async () => {
+    mockProjects([project]);
+    const onSubmit = renderEditor(profile);
+    // The Combobox filters case-insensitively — "Payments" shows the
+    // project "payments" in the dropdown, so the save must accept it too.
+    await userEvent.clear(projectField());
+    await userEvent.type(projectField(), "Payments");
+
+    expect(screen.getByRole("button", { name: /^save$/i })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: project.id })
+    );
+  });
 });
