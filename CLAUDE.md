@@ -74,7 +74,7 @@ cli/       →  ipc/       →  the same services
   that is how the CLI reaches the engine.
 - **`cli/`** — the clap command tree (`command.rs`) plus one module per
   subcommand (`profile.rs`, `tunnel.rs`, `settings.rs`, `host.rs`,
-  `daemon.rs`). `owner.rs` decides who owns the data files;
+  `project.rs`, `daemon.rs`). `owner.rs` decides who owns the data files;
   `engine_link.rs` finds a running engine or starts one.
 - **`ipc/`** — the local engine transport: a Unix socket plus a token
   (`client.rs`, `server.rs`, `endpoint.rs`, `lock.rs`).
@@ -87,9 +87,10 @@ cli/       →  ipc/       →  the same services
   aggregator: it owns the DAO traits, the service instances, and the shared
   `SshProcessManager`. Commands reach services via
   `State<'_, ServicesContainer>`.
-- **`persistence/`** — DAO traits (`ProfileDAO`, `SettingsDAO`,
-  `ManagedPIDDAO`) over `AtomicJsonStore`, which does tmp-file + fsync +
-  rename writes, rolling backups in `backups/`, and a per-path mutex.
+- **`persistence/`** — DAO traits (`ProfileDAO`, `ProjectDAO`,
+  `SettingsDAO`, `ManagedPIDDAO`) over `AtomicJsonStore`, which does
+  tmp-file + fsync + rename writes, rolling backups in `backups/`, and a
+  per-path mutex.
 - **`ssh/`** — `SshCommandBuilder` assembles `/usr/bin/ssh -N -T -L …` argv;
   `SshProcessManager` spawns it via tokio and streams `SshEvent`s over an
   mpsc channel.
@@ -102,8 +103,8 @@ cli/       →  ipc/       →  the same services
   `domain.rs` holds the serde types; `settings.rs` holds `AppSettings`.
 
 State is held in `Arc<RwLock<…>>` / `Arc<Mutex<…>>`, not actors.
-`ProfileService` and `SettingsService` cache their data in memory and
-persist through the DAO on mutation; `SettingsService` has a
+`ProfileService`, `ProjectService` and `SettingsService` cache their data
+in memory and persist through the DAO on mutation; `SettingsService` has a
 diff-then-write guard so no-op updates never hit disk.
 
 **Engine invariants** (from the Swift engine — preserve them):
@@ -128,10 +129,13 @@ One binary, `janus-ssh`, dispatches on `argv[1]`:
   engine over the local IPC (Unix socket + token). **With no engine running
   it writes the data files directly**: it takes the engine lock
   (`cli/owner.rs`, `Owner::Offline`), and the configuration commands
-  (`profile`, `settings`) then go through the DAOs in this process. So a
-  CLI command does not always need an engine — `tunnel start` starts a
-  headless daemon on demand, `tunnel stop` reports "not running" when
-  there is none, and `tunnel status` falls back to the PID registry.
+  (`profile`, `settings`, `project`) then go through the DAOs in this
+  process. So a CLI command does not always need an engine — `tunnel start`
+  starts a headless daemon on demand, `tunnel stop` reports "not running"
+  when there is none, and `tunnel status` falls back to the PID registry.
+  The `project` subcommand manages the projects (`add`, `edit`, `rm`,
+  `assign`, `unassign`, `list`, `show`); `profile add` and `profile list`
+  take `--project`.
 
 ### Frontend — layered (`src/`)
 
@@ -145,6 +149,11 @@ main.tsx        QueryClientProvider + I18nextProvider
 
 Data flows one way: **Tauri command → `lib/api/` wrapper (`invoke` + zod
 parse) → `lib/query/` hook (TanStack Query + toasts) → feature view.**
+
+A `Profile` carries a nullable `project_id` — the project it belongs to.
+The projects live in their own file (`projects.json`), the profiles in
+`profiles.json`; the two are separate documents, and the profile list is
+grouped by project in the frontend.
 
 ## Rules
 
@@ -169,8 +178,11 @@ parse) → `lib/query/` hook (TanStack Query + toasts) → feature view.**
   identifiers differ) and cannot read each other's files (the key styles
   differ). `make migrate-swift` converts them — do not hand-edit the JSON.
 - `profiles.json` is wrapped in `ProfileEnvelope { version, updated_at,
-  profiles }` (`schema_version.rs`); `settings.json` and `managed_pids.json`
-  are stored plain. Do not change the envelope's shape without a migration.
+  profiles }` (`schema_version.rs`); `projects.json` is wrapped in
+  `ProjectEnvelope { version, updated_at, projects }` with its **own**
+  version constant — the two files version independently. `settings.json`
+  and `managed_pids.json` are stored plain. Do not change an envelope's
+  shape without a migration.
 
 ### Frontend
 
