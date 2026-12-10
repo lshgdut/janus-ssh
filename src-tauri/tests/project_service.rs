@@ -7,6 +7,7 @@ use janus_ssh_lib::persistence::profile_dao::{JsonProfileDAO, ProfileDAO};
 use janus_ssh_lib::persistence::project_dao::{JsonProjectDAO, ProjectDAO};
 use janus_ssh_lib::services::profile_service::ProfileService;
 use janus_ssh_lib::services::project_service::ProjectService;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -33,6 +34,14 @@ async fn add_profile(profiles: &Profiles, name: &str) -> Profile {
         .create(name.into(), "example".into(), vec![], Behavior::default(), None)
         .await
         .unwrap()
+}
+
+/// 一个**全新的** ProjectDAO —— 同一个目录，重新打开 store。
+///
+/// 用它读回来的才是落盘的结果，而不是服务里的内存缓存 —— 落盘路径就得这么测。
+async fn fresh_project_dao(dir: &tempfile::TempDir) -> JsonProjectDAO {
+    let store = AtomicJsonStore::new(dir.path()).await.unwrap();
+    JsonProjectDAO::new(store)
 }
 
 #[tokio::test]
@@ -254,4 +263,143 @@ async fn a_delete_whose_unbind_fails_keeps_the_project() {
     assert!(matches!(err, AppError::Io { .. }), "got: {err:?}");
     // 项目还在 —— 不留「项目没了但 profile 还指着它」的半状态。
     assert!(svc.get(&a_id).await.is_some());
+}
+
+#[tokio::test]
+async fn update_of_an_unknown_project_is_rejected() {
+    let (_dir, _profiles, mut svc) = service().await;
+    let now = chrono::Utc::now();
+    let ghost = Project {
+        id: Uuid::new_v4(),
+        name: "ghost".into(),
+        color: "blue".into(),
+        description: None,
+        order: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(matches!(
+        svc.update(ghost).await.unwrap_err(),
+        AppError::ProjectNotFound { .. }
+    ));
+}
+
+#[tokio::test]
+async fn reorder_is_written_to_the_file() {
+    let (dir, _profiles, mut svc) = service().await;
+    let a = svc.create("a".into(), "blue".into(), None).await.unwrap();
+    let b = svc.create("b".into(), "green".into(), None).await.unwrap();
+    let c = svc.create("c".into(), "amber".into(), None).await.unwrap();
+
+    svc.reorder(vec![c.id, a.id, b.id]).await.unwrap();
+
+    // 重新打开文件读 —— 证明 reorder 真的重写了 projects.json。
+    let mut stored = fresh_project_dao(&dir).await.load_all().await.unwrap();
+    stored.sort_by_key(|p| p.order);
+    assert_eq!(
+        stored.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["c", "a", "b"],
+        "文件里的顺序不对"
+    );
+    assert_eq!(stored.iter().map(|p| p.order).collect::<Vec<_>>(), [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn update_is_written_to_the_file() {
+    let (dir, _profiles, mut svc) = service().await;
+    let a = svc.create("a".into(), "blue".into(), None).await.unwrap();
+
+    let mut edited = a.clone();
+    edited.name = "a2".into();
+    edited.color = "rose".into();
+    edited.description = Some("改过了".into());
+    svc.update(edited).await.unwrap();
+
+    // 重新打开文件读 —— 证明改动落盘了，不只是内存里的缓存变了。
+    let stored = fresh_project_dao(&dir).await.load_all().await.unwrap();
+    let stored = stored
+        .iter()
+        .find(|p| p.id == a.id)
+        .expect("项目应该在文件里");
+    assert_eq!(stored.name, "a2");
+    assert_eq!(stored.color, "rose");
+    assert_eq!(stored.description.as_deref(), Some("改过了"));
+    assert_eq!(stored.order, a.order, "编辑不该改排序");
+    assert_eq!(stored.created_at, a.created_at, "编辑不该改创建时间");
+}
+
+#[tokio::test]
+async fn delete_removes_the_project_from_the_file() {
+    let (dir, _profiles, mut svc) = service().await;
+    let a = svc.create("a".into(), "blue".into(), None).await.unwrap();
+    let b = svc.create("b".into(), "green".into(), None).await.unwrap();
+
+    svc.delete(&a.id).await.unwrap();
+
+    // 重新打开文件读 —— 证明项目真的从 projects.json 里没了。
+    let stored = fresh_project_dao(&dir).await.load_all().await.unwrap();
+    assert_eq!(stored.len(), 1, "文件里应该只剩一个项目");
+    assert!(stored.iter().all(|p| p.id != a.id), "删掉的项目还在文件里");
+    assert_eq!(stored[0].id, b.id, "留下的应该是另一个项目");
+}
+
+/// 数写次数的 profile DAO —— 用来证明「没必要的移动真的没写盘」。
+struct CountingProfileDAO {
+    inner: Arc<dyn ProfileDAO>,
+    writes: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ProfileDAO for CountingProfileDAO {
+    async fn load_all(&self) -> Result<Vec<Profile>, AppError> {
+        self.inner.load_all().await
+    }
+    async fn upsert(&self, profile: &Profile) -> Result<(), AppError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.upsert(profile).await
+    }
+    async fn delete(&self, id: &Uuid) -> Result<(), AppError> {
+        self.inner.delete(id).await
+    }
+    async fn exists_name(&self, name: &str, excluding: Option<&Uuid>) -> Result<bool, AppError> {
+        self.inner.exists_name(name, excluding).await
+    }
+}
+
+#[tokio::test]
+async fn assign_skips_a_profile_that_is_already_where_it_is_asked_to_be() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AtomicJsonStore::new(dir.path()).await.unwrap();
+    let inner: Arc<dyn ProfileDAO> = Arc::new(JsonProfileDAO::new(store.clone()));
+    let project_dao: Arc<dyn ProjectDAO> = Arc::new(JsonProjectDAO::new(store));
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counting: Arc<dyn ProfileDAO> = Arc::new(CountingProfileDAO {
+        inner: inner.clone(),
+        writes: writes.clone(),
+    });
+    let profiles: Profiles = Arc::new(RwLock::new(ProfileService::new(
+        counting,
+        inner.load_all().await.unwrap(),
+    )));
+    let mut svc = ProjectService::new(project_dao, vec![], profiles.clone());
+
+    let a = svc.create("a".into(), "blue".into(), None).await.unwrap();
+    let p = add_profile(&profiles, "p").await;
+    let baseline = writes.load(Ordering::SeqCst);
+
+    // 真移动 —— 要写一次盘。
+    svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), baseline + 1, "移动该写一次");
+    let after_move = profiles.read().await.get(&p.id).await.unwrap();
+    assert_eq!(after_move.project_id, Some(a.id));
+
+    // 已经在项目里了 —— 再移一次是空操作，不该重写 updated_at，也就不该写盘。
+    svc.assign_profiles(Some(a.id), vec![p.id]).await.unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), baseline + 1, "空操作不该写盘");
+    let after_noop = profiles.read().await.get(&p.id).await.unwrap();
+    assert_eq!(
+        after_noop.updated_at, after_move.updated_at,
+        "空操作不该改 updated_at"
+    );
 }

@@ -11,8 +11,13 @@ use uuid::Uuid;
 /// ProjectService — the projects, and which profiles belong to them.
 ///
 /// The membership lives on the profile (`Profile::project_id`); this service
-/// is the only place that writes it, so "delete a project" and "move a
-/// profile" cannot disagree about what the project owns.
+/// owns every operation that **moves** a profile between projects, so
+/// "delete a project" and "move a profile" cannot disagree about what a
+/// project owns.
+///
+/// It does not own the membership itself: `ProfileService::create` and
+/// `ProfileService::update` write `project_id` straight from the caller, so
+/// editing a profile can also attach it to a project.
 pub struct ProjectService {
     dao: Arc<dyn ProjectDAO>,
     projects: Vec<Project>,
@@ -175,9 +180,11 @@ impl ProjectService {
 
     /// Delete a project. **The profiles stay** — they go back to "ungrouped".
     ///
-    /// The unbind happens first and must succeed completely: a project that
-    /// is gone while profiles still point at it is a half-state nobody can
-    /// see or repair from the UI.
+    /// The unbind runs member by member — each member is its own profile
+    /// write. A failure part-way through leaves the members written so far
+    /// detached and **keeps the project**, so the state "the project is gone
+    /// but a profile still points at it" is never produced; running the
+    /// delete again finishes the job.
     pub async fn delete(&mut self, id: &Uuid) -> Result<(), AppError> {
         if self.get(id).await.is_none() {
             return Err(AppError::ProjectNotFound { id: id.to_string() });
