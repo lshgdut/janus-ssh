@@ -103,6 +103,8 @@
     "stoppedAll_one": "Stopped {{count}} tunnel in \"{{name}}\"",
     "stoppedAll_other": "Stopped {{count}} tunnels in \"{{name}}\"",
     "runFailed": "{{count}} failed: {{names}}",
+    "failureItem": "{{name}}: {{error}}",
+    "listSeparator": ", ",
     "startAllFailed": "Failed to start \"{{name}}\" — {{error}}",
     "stopAllFailed": "Failed to stop \"{{name}}\" — {{error}}",
     "none": "No projects yet",

@@ -103,6 +103,8 @@
     "stoppedAll_one": "已停止 \"{{name}}\" 的 {{count}} 条隧道",
     "stoppedAll_other": "已停止 \"{{name}}\" 的 {{count}} 条隧道",
     "runFailed": "{{count}} 条失败：{{names}}",
+    "failureItem": "{{name}}：{{error}}",
+    "listSeparator": "、",
     "startAllFailed": "启动 \"{{name}}\" 失败 — {{error}}",
     "stopAllFailed": "停止 \"{{name}}\" 失败 — {{error}}",
     "none": "还没有项目",

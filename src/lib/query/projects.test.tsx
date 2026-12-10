@@ -1,12 +1,16 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+
+const { tMock } = vi.hoisted(() => ({ tMock: vi.fn() }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (k: string, vars?: Record<string, unknown>) =>
-      vars ? `${k}:${JSON.stringify(vars)}` : k,
+    t: (k: string, vars?: Record<string, unknown>) => {
+      tMock(k, vars);
+      return vars ? `${k}:${JSON.stringify(vars)}` : k;
+    },
   }),
 }));
 
@@ -20,7 +24,9 @@ import {
   useAssignProfiles,
   useReorderProjects,
   useStartProject,
+  useStopProject,
 } from "./projects";
+import { toast } from "sonner";
 
 function makeWrapper() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -115,5 +121,55 @@ describe("useStartProject", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(invokeMock).toHaveBeenCalledWith("start_project", { projectId: project.id });
     expect(result.current.data).toEqual({ changed: ["a"], skipped: [], failed: [] });
+  });
+});
+
+/** The failed-profile list must go through the i18n keys — the mock `t`
+ *  renders `key:{"…":…}`, so the toast text spells out which keys were used. */
+describe("the failure toast", () => {
+  const failure = { name: "payments", error: "ssh exited 255" };
+  const expectedItem = `projects.failureItem:${JSON.stringify({
+    name: failure.name,
+    error: failure.error,
+  })}`;
+  const expectedToast = `projects.runFailed:${JSON.stringify({
+    count: 1,
+    names: expectedItem,
+  })}`;
+
+  beforeEach(() => {
+    tMock.mockClear();
+    vi.mocked(toast.error).mockClear();
+  });
+
+  it("routes the failed names through the i18n keys on start", async () => {
+    invokeMock.mockResolvedValueOnce({ changed: [], skipped: [], failed: [failure] });
+    const { result } = renderHook(() => useStartProject(), { wrapper: makeWrapper() });
+    result.current.mutate(project.id);
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(toast.error).toHaveBeenCalledWith(expectedToast);
+    expect(tMock).toHaveBeenCalledWith("projects.failureItem", {
+      name: failure.name,
+      error: failure.error,
+    });
+    expect(tMock.mock.calls.some((c) => c[0] === "projects.listSeparator")).toBe(true);
+    // No hard-coded CJK punctuation in the English UI.
+    expect(vi.mocked(toast.error).mock.calls[0][0]).not.toMatch(/[（）、]/);
+  });
+
+  it("routes the failed names through the i18n keys on stop", async () => {
+    invokeMock.mockResolvedValueOnce({ changed: [], skipped: [], failed: [failure] });
+    const { result } = renderHook(() => useStopProject(), { wrapper: makeWrapper() });
+    result.current.mutate(project.id);
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(toast.error).toHaveBeenCalledWith(expectedToast);
+    expect(tMock).toHaveBeenCalledWith("projects.failureItem", {
+      name: failure.name,
+      error: failure.error,
+    });
+    expect(tMock.mock.calls.some((c) => c[0] === "projects.listSeparator")).toBe(true);
+    expect(vi.mocked(toast.error).mock.calls[0][0]).not.toMatch(/[（）、]/);
   });
 });
