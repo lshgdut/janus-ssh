@@ -13,7 +13,8 @@ import { extendTailwindMerge } from "tailwind-merge";
 const twMerge = extendTailwindMerge({
   extend: {
     theme: {
-      borderRadius: ["control", "panel", "dialog"],
+      // `radius` — tailwind-merge v3 renamed the `borderRadius` theme group.
+      radius: ["control", "panel", "dialog"],
       // Sizes driven by CSS variables: `h-control` and a caller's `h-8` have
       // to be able to override each other.
       spacing: ["control", "control-sm", "nav-row", "card-y"],

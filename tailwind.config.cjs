@@ -1,6 +1,8 @@
 /** @type {import('tailwindcss').Config} */
-export default {
-  darkMode: ["class"],
+// CommonJS on purpose: v4's `@config` loader reads a `.cjs` file as CommonJS,
+// and an `export default` in here fails to load (the whole config is then
+// silently dropped).
+module.exports = {
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     container: {
@@ -159,7 +161,8 @@ export default {
       },
     },
   },
-  // animate-in / fade-in-0 / slide-in-from-right-4 …: the enter and exit
-  // animations of Radix overlays (menus, popovers, dialogs, drawers).
-  plugins: [require("tailwindcss-animate")],
+  // The enter and exit animations of Radix overlays (menus, popovers,
+  // dialogs, drawers) — animate-in / fade-in-0 / slide-in-from-right-4 … —
+  // now come from `tw-animate-css`, imported in `src/index.css`. v4 loads
+  // CSS-first plugins that way, so there is no JS plugin left here.
 };

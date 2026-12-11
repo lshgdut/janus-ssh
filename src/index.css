@@ -1,6 +1,18 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/*
+ * v4 does not read a JS config on its own — the tokens below are still
+ * configured in `tailwind.config.cjs`, loaded through `@config`.
+ */
+@config "../tailwind.config.cjs";
+
+/*
+ * v4 dropped `darkMode: "class"`; the class strategy is declared here.
+ * `useThemeApplier` puts `dark` on `<html>`, so the variant has to match the
+ * element and its descendants.
+ */
+@custom-variant dark (&:where(.dark, .dark *));
 
 /*
  * Design tokens — a port of cc-switch's v7 design system
