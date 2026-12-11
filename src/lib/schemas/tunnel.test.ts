@@ -16,7 +16,7 @@ describe("TunnelStateSchema", () => {
 describe("TunnelSchema", () => {
   it("parses a running tunnel", () => {
     const ok = TunnelSchema.parse({
-      profile_id: "11111111-1111-1111-1111-111111111111",
+      profile_id: "11111111-1111-4111-8111-111111111111",
       state: "Running",
       pid: 1234,
       started_at: "2026-01-01T00:00:00Z",

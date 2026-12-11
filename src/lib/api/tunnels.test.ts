@@ -18,17 +18,17 @@ describe("tunnel commands", () => {
   // parameter is `profile_id`; the key on this side is `profileId`.
   it("startTunnel passes profileId", async () => {
     invokeMock.mockResolvedValueOnce(null);
-    await startTunnel("11111111-1111-1111-1111-111111111111");
+    await startTunnel("11111111-1111-4111-8111-111111111111");
     expect(invokeMock).toHaveBeenCalledWith("start_tunnel", {
-      profileId: "11111111-1111-1111-1111-111111111111",
+      profileId: "11111111-1111-4111-8111-111111111111",
     });
   });
 
   it("stopTunnel passes profileId", async () => {
     invokeMock.mockResolvedValueOnce(null);
-    await stopTunnel("11111111-1111-1111-1111-111111111111");
+    await stopTunnel("11111111-1111-4111-8111-111111111111");
     expect(invokeMock).toHaveBeenCalledWith("stop_tunnel", {
-      profileId: "11111111-1111-1111-1111-111111111111",
+      profileId: "11111111-1111-4111-8111-111111111111",
     });
   });
 

@@ -17,7 +17,7 @@ import { useSshHosts } from "@/lib/query/ssh-config";
 import { useProjects } from "@/lib/query/projects";
 
 const project = {
-  id: "22222222-2222-2222-2222-222222222222",
+  id: "22222222-2222-4222-8222-222222222222",
   name: "payments",
   color: "blue",
   description: null,
@@ -27,7 +27,7 @@ const project = {
 };
 
 const profile = {
-  id: "11111111-1111-1111-1111-111111111111",
+  id: "11111111-1111-4111-8111-111111111111",
   name: "dev",
   ssh_host_alias: "home",
   forwards: [],
