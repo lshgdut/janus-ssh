@@ -2,7 +2,7 @@
 
 The limits that are still true today. Most of them are older than the CLI
 work — they were carried over from the v0.4.0 Tauri rewrite — and none of
-them is a CLI *regression*: #13 is a behaviour the CLI introduced (the
+them is a CLI *regression*: #12 is a behaviour the CLI introduced (the
 offline `tunnel status` reads the PID registry as a record), and the note in
 #5 is a CLI addition — neither is a bug the CLI inherited. They are written
 down here so that nobody has to rediscover them.
@@ -41,7 +41,7 @@ the same fields with `"version": 2` — the Swift app spells the timestamp
 Rust's `updated_at` is `#[serde(default)]`, and serde ignores the unknown
 `updatedAt` — so the timestamp is lost, not the file. The version number is
 a separate matter: the Swift app refuses a version 2 envelope outright
-(`Schema version 2 is newer than supported`) — the mirror image of #22.
+(`Schema version 2 is newer than supported`) — the mirror image of #21.
 What actually fails is the nested `Profile` — it requires `ssh_host_alias`,
 and the Swift file has `sshHostAlias` instead.
 
@@ -169,21 +169,7 @@ point the app at it.
 `Include` for the rest. The CLI says so when the two settings are set —
 `janus-ssh settings set ssh.config_path=…` answers with a `note:` line.
 
-## 6. The app icons are placeholders
-
-**What it is.** `src-tauri/icons/` holds seven files — an indigo rounded
-square with a white ring. They are not the real artwork, and the source
-image is **not committed**: `git ls-files src-tauri/icons` lists only the
-seven products, so `pnpm tauri icon` cannot be re-run from a fresh clone
-without bringing your own source image.
-
-**Impact.** The app builds, bundles and runs; the icon is just not the
-one that should be there.
-
-**Workaround.** None needed while developing. Replace the files before a
-release.
-
-## 7. There is no IPC transport on Windows
+## 6. There is no IPC transport on Windows
 
 **What it is.** `ipc/client.rs` and `ipc/server.rs` are `#[cfg(unix)]`.
 The design spec's 127.0.0.1 TCP fallback for Windows was never
@@ -200,7 +186,7 @@ the message says "engine busy" and nothing else.
 
 **Workaround.** Close the GUI before using the CLI on Windows.
 
-## 8. "engine busy" is a log line, not a dialog
+## 7. "engine busy" is a log line, not a dialog
 
 **What it is.** The GUI takes the engine lock **before** `build()`, and
 when the lock is taken it writes the message to `gui.log` (and to stderr)
@@ -217,7 +203,7 @@ dialog, no Dock badge. The user has to find the log.
 dialog. The check has to stay before the engine is assembled, but it does
 not have to stay before the window exists.
 
-## 9. `gui.log` is not rotated while the app runs
+## 8. `gui.log` is not rotated while the app runs
 
 **What it is.** The log file is rotated when it is *opened* — that is, at
 startup. The daemon's own log (`daemon.log`) is rotated while it runs (the
@@ -230,7 +216,7 @@ nothing checks its size.
 
 **Workaround.** Delete `gui.log` by hand.
 
-## 10. The declared MSRV (1.85) is never exercised
+## 9. The declared MSRV (1.85) is never exercised
 
 **What it is.** `Cargo.toml` declares `rust-version = "1.85"`, but CI
 installs `dtolnay/rust-toolchain@stable`, and local development uses
@@ -244,7 +230,7 @@ no signal.
 **Mitigation.** `Cargo.lock` is committed, which pins the versions. Really
 verifying 1.85 would need a CI job pinned to that toolchain — not set up.
 
-## 11. `useTunnels` has no callers
+## 10. `useTunnels` has no callers
 
 **What it is.** `useTunnels` in `src/lib/query/tunnels.ts` is the query hook
 for the tunnel list; it polls every two seconds (`refetchInterval: 2000`).
@@ -258,7 +244,7 @@ one at a time.
 
 **Workaround.** `janus-ssh tunnel status` prints the same information.
 
-## 12. The `~/.ssh/config` parser is a subset of ssh
+## 11. The `~/.ssh/config` parser is a subset of ssh
 
 **What it is.** `services/ssh_config_service.rs` implements:
 
@@ -285,7 +271,7 @@ profile, but there is nothing to pick from.
 **Workaround.** Point `JANUS_SSH_BIN` at a wrapper if the host list has to
 be complete.
 
-## 13. The offline `tunnel status` does not sweep the PID registry
+## 12. The offline `tunnel status` does not sweep the PID registry
 
 **What it is.** With no engine running, `tunnel status` reads the PID
 registry and prints it. It is defined as a *record* view — "what the last
@@ -298,7 +284,7 @@ it names is long gone. `tunnel start` is not blocked by it.
 **Workaround.** Run `tunnel start` once (it sweeps), or delete
 `managed_pids.json`.
 
-## 14. `beforeEach(() => invokeMock.mockReset())` registers the mock as a teardown
+## 13. `beforeEach(() => invokeMock.mockReset())` registers the mock as a teardown
 
 **What it is.** `mockReset()` returns the mock, and Vitest treats a
 function returned from a `beforeEach` hook as a **cleanup callback** — it
@@ -317,7 +303,7 @@ rejection.
 so the hook returns `undefined`. `src/lib/query/engine-events.test.tsx`
 already does it that way.
 
-## 15. `mark_reconnecting` writes `stopped_at` for a tunnel that was not stopped
+## 14. `mark_reconnecting` writes `stopped_at` for a tunnel that was not stopped
 
 **What it is.** `Tunnel::mark_reconnecting` sets `stopped_at` to the
 moment the tunnel went down. The field therefore means "the tunnel has not
@@ -330,7 +316,7 @@ user stopped this" is wrong.
 **Workaround.** Read the tunnel's `state` (`Reconnecting` / `Running` /
 `Stopped` / `Error`), not `stopped_at`, to decide what happened.
 
-## 16. CI does not compile the `commands` module
+## 15. CI does not compile the `commands` module
 
 **What it is.** `commands/profile.rs`, `commands/tunnel.rs`,
 `commands/ssh_config.rs` and `commands/settings.rs` use
@@ -349,7 +335,7 @@ not by the rust job. Both jobs have to be watched.
 Tauri dependency tree — macOS, or Linux with `libwebkit2gtk-4.1-dev`
 installed.
 
-## 17. The CI log endpoints need authentication
+## 16. The CI log endpoints need authentication
 
 **What it is.** The public API returns 403 for the log endpoints. Run and
 job conclusions are readable unauthenticated; step logs are not. `gh` has
@@ -364,7 +350,7 @@ machine or an expired token.
 locally first: `cargo test --locked --no-default-features` (Rust) and
 `pnpm test:run` / `pnpm lint` (the frontend).
 
-## 18. A second `[[bin]]` would confuse the Tauri bundler
+## 17. A second `[[bin]]` would confuse the Tauri bundler
 
 **What it is.** The one binary carries `required-features = ["gui"]`.
 During `tauri build` the CLI computes the enabled features as
@@ -379,7 +365,7 @@ ever added, the bundler may package the wrong one.
 **Not verified against the current Tauri CLI** — re-check before adding a
 second binary.
 
-## 19. `resolve_ssh_host` is a stub, and `host test` ignores `JANUS_SSH_BIN`
+## 18. `resolve_ssh_host` is a stub, and `host test` ignores `JANUS_SSH_BIN`
 
 **What it is.** `SshConfigService::resolve_host` returns a fixed answer —
 the alias as the hostname, port 22, no user, no identity files — with a
@@ -402,7 +388,7 @@ system ssh, even for a user whose ssh lives elsewhere.
 use — the same source of truth, and it honours the user's own ssh
 configuration.
 
-## 20. The tree was never formatted by rustfmt or prettier
+## 19. The tree was never formatted by rustfmt or prettier
 
 **What it is.** `cargo fmt --all -- --check` reports diffs in **48** Rust
 files, and `prettier --check "src/**/*.{ts,tsx,css}"` reports **35**
@@ -418,7 +404,7 @@ their own change.
 **Workaround.** Run `make fmt` once, on its own, and land it as a separate
 commit. After that `make fmt-check` is a real gate.
 
-## 21. `host test` still has no host-key handling of its own
+## 20. `host test` still has no host-key handling of its own
 
 **What it is.** `SshConfigService::test_connection`
 (`services/ssh_config_service.rs`) runs `/usr/bin/ssh -o BatchMode=yes
@@ -438,7 +424,7 @@ lands in `~/.ssh/known_hosts`, which the test does read.
 **Possible fix.** Build the test's argv through `KnownHosts::ssh_options()`
 as well, so both paths agree on where the accepted keys live.
 
-## 22. A V2 `profiles.json` cannot be read by an older janus-ssh
+## 21. A V2 `profiles.json` cannot be read by an older janus-ssh
 
 **What it is.** `profiles.json` went from version 1 to version 2 when
 `Profile` gained `project_id`. An older build reads a version 2 file,
@@ -452,7 +438,7 @@ same data directory cannot be used with an older build any more.
 every profile. `projects.json` can stay where it is — the old build never
 reads it.
 
-## 23. An empty project has no UI surface
+## 22. An empty project has no UI surface
 
 **What it is.** `groupProfilesByProject`
 (`src/features/profiles/grouping.ts`) drops a group with no profiles, and
@@ -472,7 +458,7 @@ bar), then edit or delete it from the header. Or use the CLI:
 `janus-ssh project rm <name> --yes` — `project rm` refuses to delete
 without `--yes`.
 
-## 24. `pnpm test:run` exits 1 on one unhandled rejection
+## 23. `pnpm test:run` exits 1 on one unhandled rejection
 
 **What it is.** Every test file passes, but the run ends with one
 unhandled rejection from `src/router.test.tsx`:
@@ -496,7 +482,7 @@ passed (N)`, `Tests N passed (N)`, `Errors 1 error`. Fixing it means
 making jsdom's `AbortSignal` the same object undici sees (a vitest
 environment shim), which is a separate change.
 
-## 25. The installed Tailwind is not the pinned one
+## 24. The installed Tailwind is not the pinned one
 
 **What it is.** `package.json` and `pnpm-lock.yaml` pin
 `tailwindcss@4.3.5`, but the installed `node_modules/tailwindcss` is
@@ -545,7 +531,7 @@ to be re-verified under v4.
 
 Do not mix the two, and do not rely on a local build to prove CI is green.
 
-## 26. A profile whose project is gone cannot be edited while an engine runs
+## 25. A profile whose project is gone cannot be edited while an engine runs
 
 **What it is.** `api::update_profile` checks the `project_id` the client
 sends: a profile that names a project that does not exist is refused with
