@@ -482,56 +482,7 @@ passed (N)`, `Tests N passed (N)`, `Errors 1 error`. Fixing it means
 making jsdom's `AbortSignal` the same object undici sees (a vitest
 environment shim), which is a separate change.
 
-## 24. The installed Tailwind is not the pinned one
-
-**What it is.** `package.json` and `pnpm-lock.yaml` pin
-`tailwindcss@4.3.5`, but the installed `node_modules/tailwindcss` is
-3.4.19. The source is written for v3: `src/index.css` uses the
-`@tailwind base/components/utilities` directives and
-`tailwind.config.cjs` is a v3-shaped config.
-
-v4 moved the PostCSS plugin into its own package (`@tailwindcss/postcss`),
-so `postcss.config.cjs` — which names `tailwindcss` as the plugin — is
-wrong for the pinned version.
-
-**Impact.** This is not hypothetical: **CI has been red on `main` since the
-bump** (commit `e097ee9`, "deps: bump tailwindcss from 3.4.19 to 4.3.5" —
-its own CI run failed). Both the "Frontend typecheck + build" and the
-"Tauri build (macOS)" jobs fail with the same error, because both run
-`pnpm install --frozen-lockfile` and then `pnpm build`:
-
-```
-Error: [postcss] It looks like you're trying to use `tailwindcss` directly
-as a PostCSS plugin. The PostCSS plugin has moved to a separate package, so
-to continue using Tailwind CSS with PostCSS you'll need to install
-`@tailwindcss/postcss` and update your PostCSS configuration.
-```
-
-A local `pnpm build` still succeeds, because the installed tree is v3 —
-which is exactly the drift: local and CI build different code. The CI
-redness is a symptom of that drift, but **it does not go away when the
-tree matches the lockfile**: the lockfile pins `tailwindcss@4.3.5` and
-`postcss.config.cjs` still names `tailwindcss` as the plugin, so
-installing the pinned tree reproduces the very same PostCSS error
-locally. CI stays red until the lockfile is re-pinned to v3 or the v4
-migration is finished (the workaround below). Every Tailwind class in the
-app is affected, not just the new ones, and the colour tokens would have
-to be re-verified under v4.
-
-**Workaround.** Pick one version and make the tree match the lockfile.
-
-- *Stay on v3*: set `tailwindcss` back to `^3.4.19` in `package.json` and
-  re-lock. The source and `tailwind.config.cjs` are already v3-shaped.
-- *Move to v4*: install `@tailwindcss/postcss`, drop `tailwind.config.cjs`
-  in favour of `@import "tailwindcss"` plus `@theme` in CSS, and re-check
-  every colour class. The tree also carries two v3-era companions that v4
-  breaks: `tailwindcss-animate@1.0.7` (its peer range is
-  `tailwindcss: ">=3.0.0 || insiders"`) and `tailwind-merge@^2.5.3` (the
-  v3 line — v4 wants tailwind-merge v3).
-
-Do not mix the two, and do not rely on a local build to prove CI is green.
-
-## 25. A profile whose project is gone cannot be edited while an engine runs
+## 24. A profile whose project is gone cannot be edited while an engine runs
 
 **What it is.** `api::update_profile` checks the `project_id` the client
 sends: a profile that names a project that does not exist is refused with
