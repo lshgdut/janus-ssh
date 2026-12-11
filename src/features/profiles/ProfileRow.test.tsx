@@ -6,7 +6,7 @@ import { i18n } from "@/i18n";
 import { ProfileRow } from "./ProfileRow";
 
 const profile = {
-  id: "11111111-1111-1111-1111-111111111111",
+  id: "11111111-1111-4111-8111-111111111111",
   name: "dev",
   ssh_host_alias: "home",
   forwards: [],

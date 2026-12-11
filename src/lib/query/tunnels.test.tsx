@@ -32,19 +32,19 @@ describe("useStartTunnel / useStopTunnel / useStopAllTunnels", () => {
   it("useStartTunnel calls start_tunnel", async () => {
     invokeMock.mockResolvedValueOnce(null);
     const { result } = renderHook(() => useStartTunnel(), { wrapper: makeWrapper() });
-    result.current.mutate("11111111-1111-1111-1111-111111111111");
+    result.current.mutate("11111111-1111-4111-8111-111111111111");
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(invokeMock).toHaveBeenCalledWith("start_tunnel",
-      { profileId: "11111111-1111-1111-1111-111111111111" });
+      { profileId: "11111111-1111-4111-8111-111111111111" });
   });
 
   it("useStopTunnel calls stop_tunnel", async () => {
     invokeMock.mockResolvedValueOnce(null);
     const { result } = renderHook(() => useStopTunnel(), { wrapper: makeWrapper() });
-    result.current.mutate("11111111-1111-1111-1111-111111111111");
+    result.current.mutate("11111111-1111-4111-8111-111111111111");
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(invokeMock).toHaveBeenCalledWith("stop_tunnel",
-      { profileId: "11111111-1111-1111-1111-111111111111" });
+      { profileId: "11111111-1111-4111-8111-111111111111" });
   });
 
   it("useStopAllTunnels calls stop_all_tunnels", async () => {

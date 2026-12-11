@@ -25,13 +25,13 @@ const profile = (id: string, name: string, project_id: string | null): Profile =
 
 describe("groupProfilesByProject", () => {
   it("orders groups by the project's order, ungrouped last", () => {
-    const a = project("11111111-1111-1111-1111-111111111111", "a", 1);
-    const b = project("22222222-2222-2222-2222-222222222222", "b", 0);
+    const a = project("11111111-1111-4111-8111-111111111111", "a", 1);
+    const b = project("22222222-2222-4222-8222-222222222222", "b", 0);
     const groups = groupProfilesByProject(
       [
-        profile("aaaaaaaa-0000-0000-0000-000000000001", "in-b", b.id),
-        profile("aaaaaaaa-0000-0000-0000-000000000002", "loose", null),
-        profile("aaaaaaaa-0000-0000-0000-000000000003", "in-a", a.id),
+        profile("aaaaaaaa-0000-4000-8000-000000000001", "in-b", b.id),
+        profile("aaaaaaaa-0000-4000-8000-000000000002", "loose", null),
+        profile("aaaaaaaa-0000-4000-8000-000000000003", "in-a", a.id),
       ],
       [a, b],
     );
@@ -39,11 +39,11 @@ describe("groupProfilesByProject", () => {
   });
 
   it("keeps the profile order inside a group", () => {
-    const a = project("11111111-1111-1111-1111-111111111111", "a", 0);
+    const a = project("11111111-1111-4111-8111-111111111111", "a", 0);
     const groups = groupProfilesByProject(
       [
-        profile("aaaaaaaa-0000-0000-0000-000000000001", "first", a.id),
-        profile("aaaaaaaa-0000-0000-0000-000000000002", "second", a.id),
+        profile("aaaaaaaa-0000-4000-8000-000000000001", "first", a.id),
+        profile("aaaaaaaa-0000-4000-8000-000000000002", "second", a.id),
       ],
       [a],
     );
@@ -52,7 +52,7 @@ describe("groupProfilesByProject", () => {
 
   it("puts a profile whose project is gone into ungrouped", () => {
     const groups = groupProfilesByProject(
-      [profile("aaaaaaaa-0000-0000-0000-000000000001", "orphan", "99999999-9999-9999-9999-999999999999")],
+      [profile("aaaaaaaa-0000-4000-8000-000000000001", "orphan", "99999999-9999-4999-8999-999999999999")],
       [],
     );
     expect(groups).toHaveLength(1);
@@ -61,7 +61,7 @@ describe("groupProfilesByProject", () => {
   });
 
   it("drops empty groups", () => {
-    const a = project("11111111-1111-1111-1111-111111111111", "a", 0);
+    const a = project("11111111-1111-4111-8111-111111111111", "a", 0);
     expect(groupProfilesByProject([], [a])).toEqual([]);
   });
 });

@@ -34,9 +34,9 @@ describe("useDeleteProfile", () => {
   it("calls delete_profile with id", async () => {
     invokeMock.mockResolvedValueOnce(null);
     const { result } = renderHook(() => useDeleteProfile(), { wrapper: makeWrapper() });
-    result.current.mutate("11111111-1111-1111-1111-111111111111");
+    result.current.mutate("11111111-1111-4111-8111-111111111111");
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(invokeMock).toHaveBeenCalledWith("delete_profile",
-      { id: "11111111-1111-1111-1111-111111111111" });
+      { id: "11111111-1111-4111-8111-111111111111" });
   });
 });
