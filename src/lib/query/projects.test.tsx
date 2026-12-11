@@ -36,7 +36,7 @@ function makeWrapper() {
 }
 
 const project = {
-  id: "22222222-2222-2222-2222-222222222222",
+  id: "22222222-2222-4222-8222-222222222222",
   name: "payments",
   color: "blue",
   description: null,

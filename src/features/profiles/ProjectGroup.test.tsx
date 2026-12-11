@@ -7,7 +7,7 @@ import { ProjectGroup } from "./ProjectGroup";
 import type { Profile, Project } from "@/lib/schemas";
 
 const project: Project = {
-  id: "11111111-1111-1111-1111-111111111111",
+  id: "11111111-1111-4111-8111-111111111111",
   name: "payments",
   color: "blue",
   description: "prod, do not touch",
@@ -17,7 +17,7 @@ const project: Project = {
 };
 
 const profile: Profile = {
-  id: "aaaaaaaa-0000-0000-0000-000000000001",
+  id: "aaaaaaaa-0000-4000-8000-000000000001",
   name: "prod-db",
   ssh_host_alias: "bastion",
   forwards: [],

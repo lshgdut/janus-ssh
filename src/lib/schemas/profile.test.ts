@@ -8,7 +8,7 @@ import {
 describe("PortForwardSchema", () => {
   it("parses a valid port forward", () => {
     const ok = PortForwardSchema.parse({
-      id: "11111111-1111-1111-1111-111111111111",
+      id: "11111111-1111-4111-8111-111111111111",
       local_host: "127.0.0.1",
       local_port: 8080,
       remote_host: "localhost",
@@ -21,7 +21,7 @@ describe("PortForwardSchema", () => {
   it("rejects out-of-range port", () => {
     expect(() =>
       PortForwardSchema.parse({
-        id: "11111111-1111-1111-1111-111111111111",
+        id: "11111111-1111-4111-8111-111111111111",
         local_host: "127.0.0.1",
         local_port: 99999,
         remote_host: "localhost",
@@ -43,7 +43,7 @@ describe("BehaviorSchema", () => {
 describe("ProfileSchema", () => {
   it("parses a profile with nested forwards and behavior", () => {
     const ok = ProfileSchema.parse({
-      id: "11111111-1111-1111-1111-111111111111",
+      id: "11111111-1111-4111-8111-111111111111",
       name: "dev",
       ssh_host_alias: "home",
       forwards: [],
