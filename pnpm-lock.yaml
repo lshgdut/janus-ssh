@@ -66,8 +66,8 @@ importers:
         specifier: ^2.1.1
         version: 2.1.1
       i18next:
-        specifier: ^27.2.10
-        version: 27.2.10(typescript@5.9.3)
+        specifier: ^27.2.12
+        version: 27.2.12(typescript@5.9.3)
       lucide-react:
         specifier: ^1.82.0
         version: 1.84.0(@types/react@18.3.31)(react@18.3.1)
@@ -82,7 +82,7 @@ importers:
         version: 7.89.0(@types/react@18.3.31)(react@18.3.1)
       react-i18next:
         specifier: ^18.0.3
-        version: 18.0.3(@types/react@18.3.31)(i18next@27.2.10(typescript@5.9.3))(react@18.3.1)(typescript@5.9.3)
+        version: 18.0.3(@types/react@18.3.31)(i18next@27.2.12(typescript@5.9.3))(react@18.3.1)(typescript@5.9.3)
       react-router-dom:
         specifier: ^6.27.0
         version: 6.30.6(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
@@ -2096,8 +2096,8 @@ packages:
   html-parse-stringify@4.0.1:
     resolution: {integrity: sha512-0zHsZJrK7S3K2aucXWL6ycoYJ/iNtIcFHC/nYQgFklPtrv5LpJctIiSCroWZWeuoXvuyFdzp6KzjJQ+OT5MfFw==}
 
-  i18next@27.2.10:
-    resolution: {integrity: sha512-v2hQPOZ4yvfhK5CNyXevVjneTX85rDxgTKSV96tftmp89yrF1MEFIDV0i6jYKEnzR3lnWDe62HktDFy6624/UQ==}
+  i18next@27.2.12:
+    resolution: {integrity: sha512-4jpNA4vesbGXIvhT4Y6DjdjhrqLFGIzFdFbg5KiOtkFk33dHRcllrfb5bJHLSK2ZSOFIhfqAYZtBZJ2MaEQrnw==}
     engines: {node: '>=22'}
     peerDependencies:
       typescript: ^5 || ^6 || ^7
@@ -4673,7 +4673,7 @@ snapshots:
 
   html-parse-stringify@4.0.1: {}
 
-  i18next@27.2.10(typescript@5.9.3):
+  i18next@27.2.12(typescript@5.9.3):
     optionalDependencies:
       typescript: 5.9.3
 
@@ -4989,10 +4989,10 @@ snapshots:
     optionalDependencies:
       '@types/react': 18.3.31
 
-  react-i18next@18.0.3(@types/react@18.3.31)(i18next@27.2.10(typescript@5.9.3))(react@18.3.1)(typescript@5.9.3):
+  react-i18next@18.0.3(@types/react@18.3.31)(i18next@27.2.12(typescript@5.9.3))(react@18.3.1)(typescript@5.9.3):
     dependencies:
       html-parse-stringify: 4.0.1
-      i18next: 27.2.10(typescript@5.9.3)
+      i18next: 27.2.12(typescript@5.9.3)
       react: 18.3.1
     optionalDependencies:
       '@types/react': 18.3.31
